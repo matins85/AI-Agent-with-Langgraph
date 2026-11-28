@@ -79,13 +79,18 @@ class LLMModel(models.Model):
                   "Keep low (0.0-0.3) for SQL/routing, higher for creative tasks.",
     )
     max_tokens = models.IntegerField(
-        default=4096,
-        help_text="Maximum tokens the model may generate in one response.",
+        default=0,
+        help_text="Maximum tokens the model may generate in one response. "
+                  "Set to 0 for no cap — the model keeps generating until it "
+                  "emits a stop token or fills the context window. Set a "
+                  "positive number only when you need a hard ceiling.",
     )
     context_window = models.IntegerField(
-        default=8192,
-        help_text="Model's total context window (input + output). Used by the "
-                  "context loader to decide when to summarise old messages.",
+        default=32768,
+        help_text="Model's total context window (input + output), in tokens. "
+                  "The factory passes this to Ollama as num_ctx. A larger "
+                  "window lets long documents fit without truncation but "
+                  "uses more memory per request.",
     )
     system_prompt = models.TextField(
         blank=True,

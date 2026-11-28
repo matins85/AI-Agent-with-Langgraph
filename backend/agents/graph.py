@@ -311,8 +311,23 @@ def run_agent_stream(user, conversation_id: Optional[str], message: str) -> Iter
     try:
         # --------------------------------------------------------------
         # Phase 1 — preamble via LangGraph
+        #
+        # IMPORTANT: LangGraph nodes RETURN update dicts; those are merged
+        # into LangGraph's internal state, not the outer `state` dict we
+        # created above. We use stream_mode="values" so each yielded value
+        # is the full, merged state — and we copy it back into `state` so
+        # Phase 2 can read retrieved_context, intent, etc. The events list
+        # is a shared reference, so step/tool events keep flowing to the UI.
         # --------------------------------------------------------------
-        for _ in graph.stream(state, {"recursion_limit": 15}):
+        for snapshot in graph.stream(state, {"recursion_limit": 15},
+                                     stream_mode="values"):
+            if isinstance(snapshot, dict):
+                events_ref = state.get("events", [])
+                for k, v in snapshot.items():
+                    if k == "events":
+                        continue
+                    state[k] = v
+                state["events"] = events_ref
             for ev in _drain():
                 yield ev
         for ev in _drain():
@@ -323,6 +338,12 @@ def run_agent_stream(user, conversation_id: Optional[str], message: str) -> Iter
         # --------------------------------------------------------------
         intent = state.get("intent", "read")
         question = state.get("reformulated_message") or state.get("raw_message", "")
+        # Diagnostic — remove once confirmed working.
+        _ctxs = state.get("retrieved_context") or []
+        _doc_count = sum(len(c.get("items") or []) for c in _ctxs
+                         if c.get("kind") == "documents")
+        print(f"[graph] phase2 intent={intent} contexts={len(_ctxs)} doc_chunks={_doc_count}",
+              flush=True)
 
         started = timezone.now()
         yield _step("response_generator", "running", "Writing answer")

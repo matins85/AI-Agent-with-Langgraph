@@ -1,30 +1,29 @@
 """
-Hybrid RAG — pick the right strategy per query.
+Hybrid RAG — retrieve from every available source in parallel.
 
-Rules:
-    - User has uploaded documents → always do vector search (so docs are
-      consulted even for questions that sound SQL-ish like "revenue").
-      Combine with SQL if the question also looks like aggregation.
-    - No documents, question looks like a DB lookup → SQL only.
-    - Otherwise → try vector (empty fallback is fine).
+There is no keyword classifier. If the user has documents we search them;
+if they have datasources AND the question semantically matches a table
+(embedding-based match via find_relevant_tables), we plan SQL. Both run
+in parallel. The response generator fuses whatever came back.
 """
 from __future__ import annotations
-from typing import Dict, Any, List, Optional
+import logging
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Dict, List, Optional
 
 from .vector import vector_retrieve, find_relevant_tables
 from .sql import generate_sql
 
+log = logging.getLogger(__name__)
 
-SQL_HINTS = ("how many", "count", "sum", "average", "avg", "total", "list ",
-             "show me", "latest", "top ", "rank", "between", "when did",
-             "group by", "aggregate")
-DOC_HINTS = ("policy", "document", "contract", "pdf", "note", "according to",
-             "handbook", "guide", "manual", "spec", "readme", "report",
-             "attached", "uploaded")
+# Minimum cosine similarity for a doc chunk to count as relevant. For
+# nomic-embed-text, related content scores 0.5–0.75; 0.3 is a permissive
+# floor that still filters obvious noise.
+SIMILARITY_FLOOR = 0.3
 
 
+# ---------------------------------------------------------------- source checks
 def _user_has_documents(user_id: Optional[int]) -> bool:
-    """True if the user has at least one successfully processed document."""
     if user_id is None:
         return False
     try:
@@ -32,53 +31,143 @@ def _user_has_documents(user_id: Optional[int]) -> bool:
         return Document.objects.filter(
             user_id=user_id, status="ready", chunk_count__gt=0
         ).exists()
-    except Exception:
+    except Exception as e:
+        print(f"[hybrid WARN] couldn't check user documents: {e}", flush=True)
         return False
 
 
-def classify_strategy(question: str, has_documents: bool = False,
-                      has_datasources: bool = False) -> str:
-    """Decide: 'vector', 'sql', or 'hybrid'."""
-    q = question.lower()
-    is_sql_hint = any(h in q for h in SQL_HINTS)
-    is_doc_hint = any(h in q for h in DOC_HINTS)
+def _user_has_datasources(
+    user_id: Optional[int],
+    datasource_ids: Optional[List[str]] = None,
+) -> bool:
+    """True if there is at least one data source this user is allowed to query.
 
-    # If user has documents, we almost always want to consult them.
-    if has_documents:
-        if is_sql_hint and has_datasources:
-            return "hybrid"
-        return "vector"
+    DataSource access is controlled via the `allowed_users` M2M: an empty
+    list means "open to everyone", a non-empty list is the allow-list.
+    We also require the row to be `is_active=True` (soft-disable switch)
+    and preferably `last_connection_status='ok'` (don't try to query a
+    source we already know is unreachable).
+    """
+    try:
+        from datasources.models import DataSource
+        from django.db.models import Q
+        qs = DataSource.objects.filter(is_active=True)
+        if user_id is not None:
+            qs = qs.filter(Q(allowed_users__isnull=True) | Q(allowed_users=user_id)).distinct()
+        if datasource_ids:
+            qs = qs.filter(id__in=datasource_ids)
+        return qs.exists()
+    except Exception as e:
+        print(f"[hybrid WARN] couldn't check user datasources: {e}", flush=True)
+        return False
 
-    # No documents on file — pure SQL or try vector as a cheap fallback.
-    if is_doc_hint:
-        return "vector"
-    if is_sql_hint or has_datasources:
-        return "sql"
-    return "vector"
+
+# ---------------------------------------------------------------- workers
+def _retrieve_docs(question: str, user_id: Optional[int]) -> List[Dict[str, Any]]:
+    try:
+        hits = vector_retrieve(
+            question, user_id=user_id, limit=6, min_similarity=SIMILARITY_FLOOR
+        )
+        print(f"[hybrid] vector_retrieve: {len(hits)} hits for {question[:60]!r}", flush=True)
+        return hits
+    except Exception as e:
+        print(f"[hybrid ERR] vector_retrieve failed: {e}", flush=True)
+        return []
 
 
+def _plan_sql(
+    question: str,
+    datasource_ids: Optional[List[str]],
+    relevant_tables: List[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    try:
+        try:
+            return generate_sql(
+                question,
+                datasource_ids=datasource_ids,
+                mode="read",
+                hint_tables=[t.get("name") for t in relevant_tables if t.get("name")],
+            )
+        except TypeError:
+            # Older signature without hint_tables
+            return generate_sql(question, datasource_ids=datasource_ids, mode="read")
+    except Exception as e:
+        print(f"[hybrid ERR] generate_sql failed: {e}", flush=True)
+        return None
+
+
+# ---------------------------------------------------------------- main entry
 def hybrid_retrieve(
     question: str,
     user_id: Optional[int] = None,
     datasource_ids: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
-    """Pick + execute the right RAG strategy and return a normalised payload."""
+    """Retrieve from every source the user has, in parallel.
+
+    Returns:
+        {
+            "strategy": "vector" | "sql" | "vector+sql" | "none",
+            "contexts": [
+                {"kind": "documents", "items": [chunk, ...]},
+                {"kind": "sql_plan", "items": [plan]},
+            ],
+        }
+    """
     has_docs = _user_has_documents(user_id)
-    has_ds = bool(find_relevant_tables(question, datasource_ids=datasource_ids, limit=1))
+    has_ds = _user_has_datasources(user_id, datasource_ids)
 
-    strategy = classify_strategy(question, has_documents=has_docs, has_datasources=has_ds)
-    payload: Dict[str, Any] = {"strategy": strategy, "contexts": []}
+    # Semantic table match — only plan SQL when the question actually maps
+    # to at least one table in the user's schema. Embedding-based, not keyword.
+    relevant_tables: List[Dict[str, Any]] = []
+    if has_ds:
+        try:
+            relevant_tables = find_relevant_tables(
+                question, datasource_ids=datasource_ids, limit=3
+            ) or []
+        except Exception as e:
+            print(f"[hybrid WARN] find_relevant_tables failed: {e}", flush=True)
 
-    if strategy in ("vector", "hybrid"):
-        # Try with a reasonable similarity floor first; if nothing comes back,
-        # relax the threshold so we still surface something useful.
-        chunks = vector_retrieve(question, user_id=user_id, limit=6, min_similarity=0.3)
-        if not chunks and has_docs:
-            chunks = vector_retrieve(question, user_id=user_id, limit=6, min_similarity=0.0)
-        payload["contexts"].append({"kind": "documents", "items": chunks})
+    strategies: List[str] = []
+    contexts: List[Dict[str, Any]] = []
 
-    if strategy in ("sql", "hybrid"):
-        sql_plan = generate_sql(question, datasource_ids=datasource_ids, mode="read")
-        payload["contexts"].append({"kind": "sql_plan", "items": [sql_plan]})
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        jobs: Dict[str, Any] = {}
 
-    return payload
+        if has_docs:
+            jobs["vector"] = pool.submit(_retrieve_docs, question, user_id)
+            strategies.append("vector")
+
+        if relevant_tables:
+            jobs["sql"] = pool.submit(
+                _plan_sql, question, datasource_ids, relevant_tables
+            )
+            strategies.append("sql")
+
+        if "vector" in jobs:
+            chunks = jobs["vector"].result() or []
+            contexts.append({"kind": "documents", "items": chunks})
+
+        if "sql" in jobs:
+            plan = jobs["sql"].result()
+            if plan:
+                contexts.append({"kind": "sql_plan", "items": [plan]})
+
+    strategy = "+".join(strategies) if strategies else "none"
+    print(f"[hybrid] hybrid_retrieve: strategy={strategy} has_docs={has_docs} has_ds={has_ds} tables={len(relevant_tables)}", flush=True)
+    return {"strategy": strategy, "contexts": contexts}
+
+
+# ---------------------------------------------------------------- back-compat
+def classify_strategy(
+    question: str,
+    has_documents: bool = False,
+    has_datasources: bool = False,
+) -> str:
+    """Kept for callers that still import this. No longer used internally."""
+    if has_documents and has_datasources:
+        return "vector+sql"
+    if has_documents:
+        return "vector"
+    if has_datasources:
+        return "sql"
+    return "none"

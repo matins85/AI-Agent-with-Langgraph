@@ -1,5 +1,6 @@
-"""Document ingestion pipeline: extract → chunk → embed → store in pgvector."""
+"""Document ingestion pipeline: extract → sanitize → chunk → embed → store."""
 import logging
+import re
 from pathlib import Path
 from celery import shared_task
 from .models import Document, DocumentChunk
@@ -9,6 +10,21 @@ logger = logging.getLogger(__name__)
 # Chunking defaults — tuned for the 8k context on nomic-embed-text / llama 3.1.
 CHUNK_SIZE = 1000          # characters
 CHUNK_OVERLAP = 150        # characters
+
+# File types we will NOT try to read as text. Catching these up front
+# gives the user a clear error instead of a cryptic DB NUL-byte failure.
+UNSUPPORTED_SUFFIXES = {
+    ".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".tgz",
+    ".exe", ".dll", ".so", ".dmg", ".iso", ".bin", ".pkg", ".app",
+    ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".tiff", ".svg",
+    ".mp3", ".wav", ".flac", ".ogg", ".m4a",
+    ".mp4", ".avi", ".mkv", ".mov", ".webm",
+    ".sqlite", ".db", ".mdb",
+}
+
+# ALL C0 control chars except \t (09), \n (0A), \r (0D), plus NUL (00).
+# Postgres rejects NUL in text columns, and the rest produce noise.
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0B\x0C\x0E-\x1F]")
 
 
 @shared_task
@@ -26,10 +42,12 @@ def process_document(document_id: str):
 
     try:
         text, page_count = _extract_text(doc.file.path, doc.mime_type)
+        text = _sanitize_text(text)
         if not text or not text.strip():
-            raise ValueError("No text could be extracted from this file.")
+            raise ValueError("No readable text could be extracted from this file.")
 
-        chunks = _chunk_text(text)
+        chunks = [_sanitize_text(c) for c in _chunk_text(text)]
+        chunks = [c for c in chunks if c.strip()]
         logger.info("Processing %s: extracted %d chars → %d chunks",
                     doc.title, len(text), len(chunks))
 
@@ -79,6 +97,17 @@ def _extract_text(path: str, mime: str) -> tuple[str, int | None]:
     """Return (text, page_count). page_count is None when not applicable."""
     p = Path(path)
     suffix = p.suffix.lower()
+    mime = (mime or "").lower()
+
+    # Reject binary / archive / media formats up front with a clear error.
+    # Falling through to read_text(errors="ignore") produces strings full
+    # of NUL bytes that Postgres won't accept, and the error the user
+    # sees would be a cryptic DB-level complaint.
+    if suffix in UNSUPPORTED_SUFFIXES:
+        raise ValueError(
+            f"{suffix} files are not supported. Supported types: "
+            "PDF, DOCX, XLSX, XLS, CSV, TXT, MD."
+        )
 
     if suffix == ".pdf" or "pdf" in mime:
         return _extract_pdf(path)
@@ -86,16 +115,33 @@ def _extract_text(path: str, mime: str) -> tuple[str, int | None]:
         return _extract_docx(path), None
     if suffix in {".xlsx", ".xlsm"} or "spreadsheet" in mime:
         return _extract_xlsx(path)
+    if suffix == ".xls" or "excel" in mime or "ms-excel" in mime:
+        return _extract_xls(path)
     if suffix == ".csv" or "csv" in mime:
         return _extract_csv(path), None
     if suffix in {".md", ".markdown", ".txt"} or mime.startswith("text/"):
         return p.read_text(encoding="utf-8", errors="ignore"), None
 
-    # Last-ditch: try to read as text
+    # Unknown type — peek at the first bytes to decide whether it's safe
+    # to read as text. A file that's mostly non-text bytes should be
+    # rejected rather than silently stripped to a few scraps of ASCII.
     try:
-        return p.read_text(encoding="utf-8", errors="ignore"), None
+        head = p.read_bytes()[:4096]
     except Exception as exc:
         raise ValueError(f"Unsupported file type: {mime or suffix}") from exc
+
+    if not head:
+        raise ValueError("File is empty.")
+
+    # Very rough heuristic: if more than 10% of the first 4KB is NUL or
+    # non-printable control bytes, it's a binary file.
+    non_text = sum(1 for b in head if b < 0x09 or (0x0E <= b < 0x20) or b == 0x7F)
+    if non_text / len(head) > 0.10:
+        raise ValueError(
+            f"This looks like a binary file ({mime or suffix}). "
+            "Supported types: PDF, DOCX, XLSX, XLS, CSV, TXT, MD."
+        )
+    return p.read_text(encoding="utf-8", errors="ignore"), None
 
 
 def _extract_pdf(path: str) -> tuple[str, int]:
@@ -138,6 +184,37 @@ def _extract_xlsx(path: str) -> tuple[str, int]:
     return "\n\n".join(sheets), len(wb.sheetnames)
 
 
+def _extract_xls(path: str) -> tuple[str, int]:
+    """Legacy Excel (.xls) — binary format, needs xlrd.
+
+    openpyxl only reads .xlsx; feeding it an .xls produces either a
+    BadZipFile error or silent garbage. We use xlrd which was built for
+    the OLE2 Compound Document format .xls uses.
+    """
+    try:
+        import xlrd
+    except ImportError as exc:
+        raise ValueError(
+            ".xls (legacy Excel) support needs the `xlrd` package. "
+            "Install it in the ingest container, or re-save the file as .xlsx."
+        ) from exc
+
+    wb = xlrd.open_workbook(path)
+    sheets = []
+    for sheet in wb.sheets():
+        rows = []
+        for r in range(sheet.nrows):
+            cells = [
+                str(sheet.cell_value(r, c)) if sheet.cell_value(r, c) != "" else ""
+                for c in range(sheet.ncols)
+            ]
+            if any(cells):
+                rows.append(" | ".join(cells))
+        if rows:
+            sheets.append(f"[sheet: {sheet.name}]\n" + "\n".join(rows))
+    return "\n\n".join(sheets), wb.nsheets
+
+
 def _extract_csv(path: str) -> str:
     import csv
     rows = []
@@ -146,6 +223,22 @@ def _extract_csv(path: str) -> str:
         for row in reader:
             rows.append(" | ".join(row))
     return "\n".join(rows)
+
+
+# ======================================================================
+# Sanitization — stop NUL bytes and other junk from reaching Postgres
+# ======================================================================
+def _sanitize_text(text: str) -> str:
+    """Strip NUL bytes and other non-printable control chars.
+
+    PostgreSQL text columns reject 0x00 outright. The rest of the C0
+    control range (except tab/newline/CR) is almost always extraction
+    garbage — invisible on display, breaks tokenizers, and makes diffs
+    noisy. Removing them loses nothing.
+    """
+    if not text:
+        return ""
+    return _CONTROL_RE.sub("", text)
 
 
 # ======================================================================

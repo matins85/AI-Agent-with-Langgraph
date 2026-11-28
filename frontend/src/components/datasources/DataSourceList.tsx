@@ -20,26 +20,47 @@ export function DataSourceList() {
   const [editing, setEditing] = useState<Partial<DataSource> | null>(null)
   const [creating, setCreating] = useState(false)
 
+  // Poll the list while any source is still unsynced or has a stale
+  // sync — that way the "Never synced" badge flips to "Synced X ago"
+  // without the user refreshing. We stop polling once every active
+  // source has both a last_schema_sync and a non-zero table_count.
   const { data = [], isLoading } = useQuery<DataSource[]>({
     queryKey: ['datasources'],
     queryFn: async () => {
       const resp = await api.get('/datasources/')
       return resp.data?.results ?? resp.data
     },
+    refetchInterval: (query) => {
+      const list = (query.state.data ?? []) as DataSource[]
+      const anyUnsynced = list.some(
+        (d) => d.is_active && (!d.last_schema_sync || d.table_count === 0),
+      )
+      return anyUnsynced ? 3000 : false
+    },
   })
 
   const testConn = useMutation({
     mutationFn: async (id: string) =>
       (await api.post(`/datasources/${id}/test-connection`)).data,
-    onSuccess: (r) =>
+    onSuccess: (r) => {
+      // Always refresh the row — the test updates last_connection_status.
+      qc.invalidateQueries({ queryKey: ['datasources'] })
       r?.success
         ? message.success(`Connected · ${r.version ?? 'ok'}`)
-        : message.error(r?.error ?? 'Connection failed'),
+        : message.error(r?.error ?? 'Connection failed')
+    },
   })
 
   const syncSchema = useMutation({
     mutationFn: async (id: string) => (await api.post(`/datasources/${id}/sync-schema`)).data,
-    onSuccess: () => message.success('Schema sync scheduled'),
+    onSuccess: () => {
+      message.success('Schema sync started — table count will update shortly')
+      // Kick off the polling loop by invalidating; refetchInterval above
+      // then keeps running every 3s until the sync finishes.
+      qc.invalidateQueries({ queryKey: ['datasources'] })
+    },
+    onError: (err: any) =>
+      message.error(err?.response?.data?.detail ?? 'Could not schedule sync'),
   })
 
   const del = useMutation({

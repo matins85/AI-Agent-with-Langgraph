@@ -38,6 +38,16 @@ interface ChatState {
   toggleThinkingPanel: () => void
 }
 
+// Token-batching buffer. Tokens arrive 50–200 times per second from the
+// LLM; flushing each through React.setState would re-render the whole
+// chat view that many times. We instead coalesce tokens into a single
+// per-frame flush via requestAnimationFrame, which caps renders at ~60Hz
+// regardless of token rate. This is the single biggest perceived-speed
+// improvement — the stream feels instant because the main thread stays
+// free to actually paint.
+let _tokenBuffer = ''
+let _rafScheduled = false
+
 const EMPTY_STREAMING: StreamingMessage = {
   id: 'streaming',
   role: 'assistant',
@@ -60,9 +70,44 @@ export const useChatStore = create<ChatState>((set, get) => ({
   appendMessage: (message) =>
     set((state) => ({ messages: [...state.messages, message] })),
 
-  startStreaming: () => set({ streamingMessage: { ...EMPTY_STREAMING, steps: [], attachments: [], pendingApprovals: [] } }),
+  startStreaming: () => {
+    // Clear any carried-over token buffer when a new stream starts.
+    _tokenBuffer = ''
+    _rafScheduled = false
+    set({ streamingMessage: { ...EMPTY_STREAMING, steps: [], attachments: [], pendingApprovals: [] } })
+  },
 
   applyEvent: (event) => {
+    // Tokens are the hot path — batch them at ~60fps via rAF.
+    // Everything else (steps, tool_calls, approvals) flows through the
+    // normal set() path because those arrive at most a handful of times
+    // per response and need to render immediately.
+    if (event.type === 'token') {
+      _tokenBuffer += (event as any).content ?? ''
+      if (!_rafScheduled) {
+        _rafScheduled = true
+        const raf = typeof requestAnimationFrame !== 'undefined'
+          ? requestAnimationFrame
+          : (cb: () => void) => setTimeout(cb, 16)
+        raf(() => {
+          _rafScheduled = false
+          if (!_tokenBuffer) return
+          const chunk = _tokenBuffer
+          _tokenBuffer = ''
+          set((state) => {
+            if (!state.streamingMessage) return {}
+            return {
+              streamingMessage: {
+                ...state.streamingMessage,
+                content: state.streamingMessage.content + chunk,
+              },
+            }
+          })
+        })
+      }
+      return
+    }
+
     const state = get()
     if (!state.streamingMessage) return
     const sm = { ...state.streamingMessage }
@@ -120,10 +165,6 @@ export const useChatStore = create<ChatState>((set, get) => ({
         break
       }
 
-      case 'token':
-        sm.content += (event as any).content ?? ''
-        break
-
       case 'approval_required':
         sm.pendingApprovals = [...sm.pendingApprovals, event as ApprovalEvent]
         break
@@ -143,13 +184,20 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   finishStreaming: () => {
+    // Flush any tokens still sitting in the rAF buffer so the final
+    // message content is complete (the last batch of tokens may not
+    // have been painted yet when the stream closes).
+    const pending = _tokenBuffer
+    _tokenBuffer = ''
+    _rafScheduled = false
     const sm = get().streamingMessage
     if (!sm) return
+    const finalContent = sm.content + pending
     const finalMessage: Message = {
       id: sm.finalMessageId ?? sm.id,
       conversation: get().activeConversationId ?? '',
       role: 'assistant',
-      content: sm.content,
+      content: finalContent,
       steps: sm.steps,
       attachments: sm.attachments,
       scores: sm.scores,

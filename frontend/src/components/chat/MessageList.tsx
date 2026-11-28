@@ -1,19 +1,35 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useLayoutEffect, useRef } from 'react'
 import { MessageBubble } from './MessageBubble'
 import { useChatStore } from '@/stores/chatStore'
 
 export function MessageList() {
   const { messages, streamingMessage } = useChatStore()
   const endRef = useRef<HTMLDivElement>(null)
+  const containerRef = useRef<HTMLDivElement>(null)
 
+  // Only auto-scroll when the user is already near the bottom; and use
+  // `auto` (jump) instead of `smooth` so streaming doesn't fight the
+  // scroll animation. `smooth` queues an animation per token — for a
+  // 300-token answer that's ~300 overlapping animations, which the
+  // browser ends up dropping anyway and feels laggy.
+  useLayoutEffect(() => {
+    const el = containerRef.current
+    if (!el) return
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight
+    if (distanceFromBottom < 160) {
+      endRef.current?.scrollIntoView({ behavior: 'auto', block: 'end' })
+    }
+  }, [messages.length, streamingMessage?.content, streamingMessage?.steps.length, streamingMessage?.pendingApprovals.length])
+
+  // Jump once when a new conversation loads, regardless of position.
   useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [messages, streamingMessage?.content, streamingMessage?.steps.length, streamingMessage?.pendingApprovals.length])
+    endRef.current?.scrollIntoView({ behavior: 'auto', block: 'end' })
+  }, [messages.length === 0])
 
   const empty = messages.length === 0 && !streamingMessage
 
   return (
-    <div style={{ flex: 1, overflowY: 'auto', padding: '0 20px' }}>
+    <div ref={containerRef} style={{ flex: 1, overflowY: 'auto', padding: '0 20px' }}>
       <div style={{ maxWidth: 760, margin: '0 auto', padding: '32px 0 40px' }}>
         {empty && (
           <div style={{

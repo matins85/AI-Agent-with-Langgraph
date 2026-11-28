@@ -63,6 +63,7 @@ langchain-postgres>=0.0.12,<0.1
 pypdf>=5,<6
 python-docx>=1.1,<2
 openpyxl>=3.1,<4
+xlrd>=2.0,<3  # legacy .xls support
 beautifulsoup4>=4.12,<5
 markdown>=3.7,<4
 tiktoken>=0.8,<1

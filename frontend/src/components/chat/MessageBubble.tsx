@@ -7,6 +7,7 @@
  *   - Thinking panel sits above the response text inside the same container
  *   - Analytics attachments appear below the text, still inside the border
  */
+import { memo } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { Tag, Button, Tooltip } from 'antd'
@@ -24,7 +25,7 @@ interface Props {
   streamingApprovals?: ApprovalEvent[]
 }
 
-export function MessageBubble({
+function MessageBubbleImpl({
   message, streaming, streamingSteps, streamingAttachments, streamingApprovals,
 }: Props) {
   const isUser = message.role === 'user'
@@ -89,13 +90,34 @@ export function MessageBubble({
         </div>
       ))}
 
-      {/* Response text */}
+      {/* Response text.
+          While streaming we render as plain text with preserved whitespace —
+          running ReactMarkdown on an ever-growing string costs O(N²) and is
+          the single worst offender for perceived stream speed. The moment
+          the stream ends and `streaming` flips to false, we switch to the
+          full markdown renderer with code blocks, tables, etc. */}
       {(message.content || streaming) && (
-        <div className="md-body" style={{ marginBottom: attachments?.length ? 14 : 0 }}>
-          <ReactMarkdown remarkPlugins={[remarkGfm]}>
-            {message.content || ' '}
-          </ReactMarkdown>
-        </div>
+        streaming ? (
+          <div
+            className="md-body streaming-body"
+            style={{
+              marginBottom: attachments?.length ? 14 : 0,
+              whiteSpace: 'pre-wrap',
+              wordBreak: 'break-word',
+              fontSize: 15,
+              lineHeight: 1.6,
+            }}
+          >
+            {message.content}
+            <span className="streaming-cursor" aria-hidden>▋</span>
+          </div>
+        ) : (
+          <div className="md-body" style={{ marginBottom: attachments?.length ? 14 : 0 }}>
+            <ReactMarkdown remarkPlugins={[remarkGfm]}>
+              {message.content || ' '}
+            </ReactMarkdown>
+          </div>
+        )
       )}
 
       {/* Analytics (tables, charts) */}
@@ -117,6 +139,27 @@ export function MessageBubble({
     </div>
   )
 }
+
+/**
+ * Only re-render when something that actually changed is visible on screen.
+ * For settled messages (streaming === false) React.memo's shallow compare
+ * on `message` saves us from re-rendering the whole history on every token.
+ * For the streaming message, we re-render only when content or step count
+ * or approvals change — not on identity-only state churn.
+ */
+export const MessageBubble = memo(MessageBubbleImpl, (prev, next) => {
+  if (prev.message.id !== next.message.id) return false
+  if (prev.message.content !== next.message.content) return false
+  if (prev.streaming !== next.streaming) return false
+  if ((prev.streamingSteps?.length ?? 0) !== (next.streamingSteps?.length ?? 0)) return false
+  if ((prev.streamingAttachments?.length ?? 0) !== (next.streamingAttachments?.length ?? 0)) return false
+  if ((prev.streamingApprovals?.length ?? 0) !== (next.streamingApprovals?.length ?? 0)) return false
+  // Catch step-status transitions (running → complete) without a length change.
+  const prevStepKey = prev.streamingSteps?.map(s => s.status).join('|') ?? ''
+  const nextStepKey = next.streamingSteps?.map(s => s.status).join('|') ?? ''
+  if (prevStepKey !== nextStepKey) return false
+  return true
+})
 
 function ConfidenceChip({ score }: { score: number }) {
   const pct = Math.round(score * 100)

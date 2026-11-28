@@ -146,3 +146,15 @@ code, pre, .mono { font-family: var(--font-mono); font-size: 13px; }
   font-family: var(--font-sans);
 }
 .ant-modal-content { border-radius: var(--radius-lg) !important; }
+
+/* Streaming cursor — blinks at the end of in-flight text */
+.streaming-cursor {
+  display: inline-block;
+  margin-left: 2px;
+  color: var(--text-secondary);
+  animation: streaming-blink 1s steps(2, start) infinite;
+}
+@keyframes streaming-blink { to { visibility: hidden; } }
+@media (prefers-reduced-motion: reduce) {
+  .streaming-cursor { animation: none; opacity: 0.6; }
+}

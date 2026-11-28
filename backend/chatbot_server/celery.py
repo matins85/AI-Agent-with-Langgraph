@@ -3,10 +3,15 @@ Celery configuration for the chatbot server.
 
 Queues:
     - priority:       user-facing fast tasks (small LLM calls, cache refresh)
-    - ingest:         document chunking + embedding (heavy)
+    - default:        the fallback queue — any task without an explicit
+                      routing rule lands here
     - analytics:      scheduled reports, data profiling
-    - maintenance:    schema sync, memory cleanup, cache eviction
-    - default:        everything else
+    - ingest:         document chunking + embedding (heavy)
+    - maintenance:    schema sync, memory cleanup, cache eviction, health
+
+    Worker assignments (see docker-compose.dev.yml):
+        celery_worker  → priority, default, analytics
+        celery_ingest  → ingest, maintenance
 """
 import os
 from celery import Celery
@@ -20,21 +25,53 @@ app.autodiscover_tasks()
 
 
 # ==============================================================================
+# Queue routing
+#
+# Without this, every .delay() call goes to Celery's unnamed default queue
+# ("celery"), which NO worker in this project listens to — so tasks pile
+# up in Redis and never execute. Route every known task to the queue a
+# worker actually consumes.
+#
+# The default fallback is the "default" queue, which celery_worker picks
+# up, so any newly-added task without an explicit route still runs.
+# ==============================================================================
+app.conf.task_default_queue = "default"
+
+app.conf.task_routes = {
+    # Document ingestion — heavy, goes to the ingest worker
+    "documents.tasks.*": {"queue": "ingest"},
+
+    # Schema introspection + data profiling — slow, periodic, on maintenance
+    "datasources.tasks.sync_schema": {"queue": "maintenance"},
+    "datasources.tasks.sync_all_schemas": {"queue": "maintenance"},
+    "datasources.tasks.profile_all_datasources": {"queue": "maintenance"},
+
+    # Housekeeping — low priority, runs on maintenance
+    "agents.tasks.cleanup_semantic_cache": {"queue": "maintenance"},
+    "conversations.tasks.archive_old_conversations": {"queue": "maintenance"},
+
+    # Health checks — short, frequent; go on priority so they don't wait
+    # behind a long ingest
+    "llm_models.tasks.check_llm_health": {"queue": "priority"},
+}
+
+
+# ==============================================================================
 # Scheduled tasks
 # ==============================================================================
 app.conf.beat_schedule = {
-    # Refresh schema introspection every 6 hours per registered data source
+    # Refresh schema introspection every 6 hours per registered data source.
+    # The user also gets a sync on create and can trigger one from the UI;
+    # this is just the safety-net periodic refresh.
     "sync-datasource-schemas": {
         "task": "datasources.tasks.sync_all_schemas",
-        # "schedule": crontab(hour="*/6", minute=0),
-        'schedule': 10.0,  # Every 10 seconds
+        "schedule": crontab(hour="*/6", minute=0),
     },
 
-    # Update statistical profiles nightly
+    # Deeper statistical profiling nightly — expensive, so off-hours.
     "profile-datasource-stats": {
         "task": "datasources.tasks.profile_all_datasources",
-        # "schedule": crontab(hour=2, minute=30),
-        'schedule': 10.0,  # Every 10 seconds
+        "schedule": crontab(hour=2, minute=30),
     },
 
     # Purge stale semantic cache entries daily
