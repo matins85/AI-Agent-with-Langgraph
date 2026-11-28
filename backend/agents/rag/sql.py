@@ -27,6 +27,37 @@ logger = logging.getLogger(__name__)
 # Keywords in a generated query that force it through the mutation path
 MUTATION_KEYWORDS = ("INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "CREATE", "TRUNCATE")
 
+# Strings the LLM reaches for when it doesn't actually have a value.
+# Detecting these up front prevents running SQL with a guaranteed-empty
+# result against the user's real database — and the ugly DB error that
+# usually follows (e.g. invalid input syntax for type uuid: "YOUR_ID").
+# Match case-insensitively; most false positives are harmless since a
+# real value wouldn't contain these tokens.
+import re as _re
+_PLACEHOLDER_PATTERNS = [
+    _re.compile(p, _re.IGNORECASE) for p in (
+        r"'[^']*(?:specific|your|some|example|placeholder|insert|fill|replace)[-_ ](?:id|uuid|value|here|name)[^']*'",
+        r"'<[^>']+>'",            # '<id>', '<customer_name>'
+        r"'\{[^}']+\}'",          # '{id}', '{customer_name}'
+        r"'xxx+'",                # 'xxx', 'xxxxxx'
+        r"'TODO'",
+        r"'NULL_PLACEHOLDER'",
+        r"'(?:foo|bar|baz)(?:\d+)?'",
+    )
+]
+_PLACEHOLDER_PATTERNS_STRICT = _PLACEHOLDER_PATTERNS + [
+    _re.compile(r"'example@example\.com'", _re.IGNORECASE),
+]
+
+
+def _contains_placeholder(sql: str) -> Optional[str]:
+    """Return the offending placeholder literal, or None if the SQL is clean."""
+    for pat in _PLACEHOLDER_PATTERNS_STRICT:
+        m = pat.search(sql)
+        if m:
+            return m.group(0)
+    return None
+
 
 def generate_sql(
     question: str,
@@ -73,6 +104,34 @@ def generate_sql(
     if not sql:
         return {"success": False, "error": "LLM produced no SQL", "raw": raw[:1000]}
 
+    # The LLM signalled that this question doesn't actually need SQL
+    # (e.g. "how do I delete a document?" is a UI how-to, not a query).
+    # Return a non-success result so the response generator ignores this
+    # context path entirely and relies on document RAG / general reasoning.
+    if "NO_QUERY_NEEDED" in sql.upper():
+        return {
+            "success": False,
+            "no_query_needed": True,
+            "reason": "LLM determined no database query is needed for this question.",
+        }
+
+    # Guard against the hallucinated-placeholder pattern. The LLM will
+    # sometimes write `WHERE id = 'specific-uuid-here'` when the user
+    # didn't give it a real id. Running that against a real DB raises
+    # cryptic type errors (e.g. invalid input syntax for type uuid).
+    offender = _contains_placeholder(sql)
+    if offender:
+        return {
+            "success": False,
+            "error": (
+                f"The model produced a placeholder value ({offender}) instead "
+                f"of a real one. The question probably doesn't contain enough "
+                f"detail to identify a specific row. Try asking more generally "
+                f"(e.g. 'list recent X') or include the exact id."
+            ),
+            "sql": sql,
+        }
+
     # Classify the operation
     operation = _classify_operation(sql)
 
@@ -103,6 +162,17 @@ def execute_sql(
         ds = DataSource.objects.get(pk=datasource_id)
     except DataSource.DoesNotExist:
         return {"success": False, "error": "Data source not found"}
+
+    # Belt-and-suspenders: even if generate_sql missed a placeholder, or
+    # someone calls execute_sql with a hand-crafted query, refuse to run
+    # anything that contains an obvious hallucinated literal.
+    offender = _contains_placeholder(sql)
+    if offender:
+        return {
+            "success": False,
+            "error": f"Refused to execute SQL containing a placeholder literal: {offender}",
+            "sql": sql,
+        }
 
     op = _classify_operation(sql)
     connector = get_connector(ds)
@@ -216,7 +286,24 @@ Rules:
 - Respect every GOTCHA listed above — they are non-negotiable.
 - Prefer the sample queries as templates when the question matches their shape.
 - Keep the query concise; no comments or explanation.
-- Reply with ONLY the SQL inside ```sql``` code fences, nothing else.
+
+Values:
+- Use ONLY literal values the user actually provided in their question,
+  or values that come from the schema itself.
+- NEVER invent a placeholder literal like 'specific-uuid-here', 'YOUR_VALUE',
+  '<id>', 'example@example.com', 'xxx', 123456 or any other made-up value.
+  Those always break at execution time because the row doesn't exist.
+- If the question asks about a specific thing but gives no identifier,
+  write a general query that LISTS candidates (e.g., ORDER BY created_at
+  DESC LIMIT 20) so the user can see what's there and then re-ask with
+  a real id. Do NOT guess an id.
+- If the question doesn't actually need the database at all (e.g.,
+  it's asking how to use the app rather than for data), respond with
+  exactly the single word NO_QUERY_NEEDED inside the code fence instead
+  of SQL.
+
+Reply with ONLY the SQL (or NO_QUERY_NEEDED) inside ```sql``` code
+fences, nothing else.
 """
 
 

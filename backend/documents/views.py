@@ -32,3 +32,31 @@ class DocumentDetailView(generics.RetrieveDestroyAPIView):
 
     def get_queryset(self):
         return Document.objects.filter(user=self.request.user)
+
+    def perform_destroy(self, instance):
+        """Delete the document row AND clean up what Django cascade won't.
+
+        Cascade handles:
+            - DocumentChunk rows (FK on_delete=CASCADE)
+        We handle here:
+            - The uploaded file on disk under MEDIA_ROOT/documents/YYYY/MM/,
+              which Django leaves behind when a FileField row is deleted.
+              Without this the media volume grows forever.
+
+        If a `process_document` task is still running when the user hits
+        delete, it will fail cleanly on the next file read (tasks.py's
+        outer try/except catches FileNotFoundError and marks the doc as
+        failed — and by then the row doesn't exist anyway, so the final
+        .save() is a no-op).
+        """
+        file_field = instance.file
+        instance.delete()
+        # Delete the file AFTER the row is gone so a mid-transaction
+        # rollback doesn't leave us with no row AND no file.
+        if file_field and file_field.name:
+            try:
+                file_field.storage.delete(file_field.name)
+            except Exception:
+                # Storage backend may already have purged it, or the file
+                # was never actually written. Not worth failing the request.
+                pass

@@ -21,6 +21,7 @@ and receives Server-Sent Events as the graph runs:
 """
 import json
 import logging
+from asgiref.sync import sync_to_async
 from django.http import StreamingHttpResponse, JsonResponse
 from rest_framework.views import APIView
 from rest_framework import permissions
@@ -28,6 +29,11 @@ from rest_framework import permissions
 from .graph import run_agent_stream, run_agent_sync
 
 logger = logging.getLogger(__name__)
+
+# Sentinel value for "generator exhausted", used with the 2-arg form of
+# next() so StopIteration doesn't have to be marshalled across the thread
+# boundary (which asyncio handles awkwardly).
+_DONE = object()
 
 
 def _sse(event: str, data: dict) -> str:
@@ -46,7 +52,10 @@ class ChatStreamView(APIView):
         if not message:
             return JsonResponse({"error": "message is required"}, status=400)
 
-        def event_generator():
+        # --- the SYNCHRONOUS event producer -------------------------------
+        # run_agent_stream calls Django ORM + LangGraph + Ollama; all of
+        # those are synchronous, so the producer must stay sync too.
+        def _produce_events():
             try:
                 # Warm-up comment — some proxies won't send bytes until
                 # they see the first payload. SSE comment lines start with `:`.
@@ -62,6 +71,29 @@ class ChatStreamView(APIView):
             except Exception as exc:
                 logger.exception("Agent stream failed")
                 yield _sse("error", {"message": str(exc)})
+
+        # --- ASYNC bridge -------------------------------------------------
+        # Under ASGI/uvicorn, StreamingHttpResponse can only flush per-yield
+        # when its iterable is an ASYNC iterator. Giving it a plain sync
+        # generator makes Django run the WHOLE thing in a worker thread
+        # and send the response all at once — which is exactly the
+        # buffering we're trying to escape, and what caused the warning:
+        #   "StreamingHttpResponse must consume synchronous iterators in
+        #    order to serve them asynchronously."
+        #
+        # The async wrapper here pulls one item from the sync producer at
+        # a time via sync_to_async, yielding it to the event loop between
+        # each pull. That means every token the LLM emits is flushed to
+        # the socket within a few ms of being produced, instead of waiting
+        # for the whole response to finish.
+        async def event_generator():
+            sync_gen = _produce_events()
+            pull = sync_to_async(next, thread_sensitive=True)
+            while True:
+                item = await pull(sync_gen, _DONE)
+                if item is _DONE:
+                    break
+                yield item
 
         response = StreamingHttpResponse(event_generator(), content_type="text/event-stream")
         response["Cache-Control"] = "no-cache"

@@ -53,6 +53,24 @@ ENVIRONMENT = os.environ.get("ENVIRONMENT", "development")
 DEBUG = ENVIRONMENT in {"development", "test"}
 
 SECRET_KEY = os.environ.get("SECRET_KEY", "dev-insecure-change-me")
+
+# --- Third-party deprecation warnings ---------------------------------------
+# LangGraph's own `langgraph.checkpoint.base.__init__` imports a serializer
+# that warns about a default-argument change we have no way to pass
+# through (we don't instantiate JsonPlusSerializer ourselves — LangGraph
+# does it internally when `from langgraph.graph import StateGraph` runs).
+# Silence that single warning class so it doesn't spam every SSE response.
+# When we upgrade past langgraph 0.3, this filter can go.
+import warnings as _warnings
+try:
+    from langchain_core._api import LangChainPendingDeprecationWarning as _LCPDW
+    _warnings.filterwarnings(
+        "ignore",
+        category=_LCPDW,
+        message=".*allowed_objects.*",
+    )
+except Exception:
+    _warnings.filterwarnings("ignore", message=".*allowed_objects.*")
 FIELD_ENCRYPTION_KEY = os.environ.get("FIELD_ENCRYPTION_KEY", "").encode("utf-8") or None
 
 ALLOWED_HOSTS = ["web", "localhost", "127.0.0.1", "0.0.0.0"]
@@ -120,6 +138,20 @@ if DEBUG:
     INSTALLED_APPS.append("debug_toolbar")
     MIDDLEWARE.insert(0, "debug_toolbar.middleware.DebugToolbarMiddleware")
     INTERNAL_IPS = ["127.0.0.1"]
+    # Debug Toolbar consumes the entire response body to inject its panel,
+    # which breaks SSE / StreamingHttpResponse by buffering tokens until
+    # the generator closes. Skip the toolbar for any streaming endpoint
+    # so tokens flush to the browser in real time.
+    def _show_toolbar(request):
+        if request.META.get("REMOTE_ADDR") not in INTERNAL_IPS:
+            return False
+        if request.path.startswith("/agents/chat/stream"):
+            return False
+        accept = request.META.get("HTTP_ACCEPT", "")
+        if "text/event-stream" in accept:
+            return False
+        return True
+    DEBUG_TOOLBAR_CONFIG = {"SHOW_TOOLBAR_CALLBACK": _show_toolbar}
 
 ROOT_URLCONF = "chatbot_server.urls"
 WSGI_APPLICATION = "chatbot_server.wsgi.application"

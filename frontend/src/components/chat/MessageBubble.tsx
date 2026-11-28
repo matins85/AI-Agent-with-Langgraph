@@ -7,15 +7,22 @@
  *   - Thinking panel sits above the response text inside the same container
  *   - Analytics attachments appear below the text, still inside the border
  */
-import { memo } from 'react'
+import { memo, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { Tag, Button, Tooltip } from 'antd'
-import { LikeOutlined, DislikeOutlined } from '@ant-design/icons'
+import {
+  LikeOutlined, DislikeOutlined, CopyOutlined, CheckOutlined,
+} from '@ant-design/icons'
 import { ThinkingPanel } from './ThinkingPanel'
 import { AnalyticsRenderer } from '@/components/analytics/AnalyticsRenderer'
 import { ApprovalCard, type ApprovalEvent } from '@/components/approval/ApprovalCard'
+import { CodeBlock } from './CodeBlock'
 import type { Message } from '@/types'
+
+const MARKDOWN_COMPONENTS = {
+  code: CodeBlock as any,
+}
 
 interface Props {
   message: Message
@@ -113,11 +120,22 @@ function MessageBubbleImpl({
           </div>
         ) : (
           <div className="md-body" style={{ marginBottom: attachments?.length ? 14 : 0 }}>
-            <ReactMarkdown remarkPlugins={[remarkGfm]}>
+            <ReactMarkdown remarkPlugins={[remarkGfm]} components={MARKDOWN_COMPONENTS}>
               {message.content || ' '}
             </ReactMarkdown>
           </div>
         )
+      )}
+
+      {/* Pre-token skeleton — the agent has started work (steps are running)
+          but hasn't emitted any tokens yet. Shows the user something is
+          about to happen instead of an empty gap. */}
+      {streaming && !message.content && steps && steps.length > 0 && (
+        <div className="response-skeleton" aria-hidden>
+          <div className="skeleton-line" style={{ width: '92%' }} />
+          <div className="skeleton-line" style={{ width: '78%' }} />
+          <div className="skeleton-line" style={{ width: '64%' }} />
+        </div>
       )}
 
       {/* Analytics (tables, charts) */}
@@ -125,9 +143,10 @@ function MessageBubbleImpl({
         <AnalyticsRenderer attachments={attachments} />
       )}
 
-      {/* Feedback row */}
+      {/* Feedback row — copy + thumbs */}
       {!streaming && message.content && (
-        <div style={{ display: 'flex', gap: 2, marginTop: 10 }}>
+        <div className="message-actions" style={{ display: 'flex', gap: 2, marginTop: 10 }}>
+          <CopyMessageButton text={message.content} />
           <Tooltip title="Good answer">
             <Button type="text" size="small" icon={<LikeOutlined />} />
           </Tooltip>
@@ -137,6 +156,30 @@ function MessageBubbleImpl({
         </div>
       )}
     </div>
+  )
+}
+
+function CopyMessageButton({ text }: { text: string }) {
+  const [copied, setCopied] = useState(false)
+  const onCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(text)
+      setCopied(true)
+      setTimeout(() => setCopied(false), 1400)
+    } catch {
+      // Clipboard API can be blocked; fail silently.
+    }
+  }
+  return (
+    <Tooltip title={copied ? 'Copied' : 'Copy'}>
+      <Button
+        type="text"
+        size="small"
+        icon={copied ? <CheckOutlined /> : <CopyOutlined />}
+        onClick={onCopy}
+        aria-label="Copy message"
+      />
+    </Tooltip>
   )
 }
 

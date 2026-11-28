@@ -44,7 +44,12 @@ services:
       dockerfile: Dockerfile
     image: chatbot-backend:latest
     container_name: chatbot_web
-    command: python manage.py runserver 0.0.0.0:8000
+    # uvicorn, not runserver: Django's dev server internally buffers
+    # StreamingHttpResponse chunks (SSE tokens accumulate until the
+    # generator closes, rather than flushing per-yield). uvicorn flushes
+    # every yield straight to the socket, which is what live token
+    # streaming needs.
+    command: uvicorn chatbot_server.asgi:application --host 0.0.0.0 --port 8000 --reload --reload-dir /code --log-level info --timeout-keep-alive 5
     ports:
       - "8000:8000"
     volumes:
