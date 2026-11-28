@@ -1,0 +1,382 @@
+"""
+Django settings for the AI Agent Chatbot platform.
+
+Follows the patterns established in MpredictionServer for consistency.
+"""
+import os
+import logging
+from pathlib import Path
+from datetime import timedelta
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+
+# Load environment variables from .env file
+try:
+    from dotenv import load_dotenv
+    env_path = BASE_DIR / '.env'
+    if env_path.exists():
+        load_dotenv(env_path)
+except ImportError:
+    pass
+
+logger = logging.getLogger(__name__)
+
+# ==============================================================================
+# Helpers
+# ==============================================================================
+
+def _env_int(name, default):
+    try:
+        return int(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return int(default)
+
+
+def _env_bool(name, default=False):
+    raw_value = os.environ.get(name)
+    if raw_value is None:
+        return default
+    return str(raw_value).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _env_list(name, default=None):
+    raw = os.environ.get(name, "")
+    if not raw:
+        return default or []
+    return [item.strip() for item in raw.split(",") if item.strip()]
+
+
+# ==============================================================================
+# Environment
+# ==============================================================================
+ENVIRONMENT = os.environ.get("ENVIRONMENT", "development")
+DEBUG = ENVIRONMENT in {"development", "test"}
+
+SECRET_KEY = os.environ.get("SECRET_KEY", "dev-insecure-change-me")
+FIELD_ENCRYPTION_KEY = os.environ.get("FIELD_ENCRYPTION_KEY", "").encode("utf-8") or None
+
+ALLOWED_HOSTS = ["web", "localhost", "127.0.0.1", "0.0.0.0"]
+ALLOWED_HOSTS.extend(_env_list("ALLOWED_HOSTS"))
+
+FRONT_END_URL = os.environ.get("FRONT_END_URL", "http://localhost:5173").strip()
+
+
+# ==============================================================================
+# Applications
+# ==============================================================================
+INSTALLED_APPS = [
+    # Django core
+    "django.contrib.admin",
+    "django.contrib.auth",
+    "django.contrib.contenttypes",
+    "django.contrib.sessions",
+    "django.contrib.messages",
+    "django.contrib.staticfiles",
+    "django.contrib.humanize",
+    "django.contrib.sites",
+
+    # Third party
+    "rest_framework",
+    "rest_framework.authtoken",
+    "rest_framework_simplejwt.token_blacklist",
+    "corsheaders",
+    "django_filters",
+    "drf_spectacular",
+    "django_celery_beat",
+    "django_celery_results",
+    "allauth",
+    "allauth.account",
+    "allauth.socialaccount",
+    "dj_rest_auth",
+    "dj_rest_auth.registration",
+    "django_cleanup.apps.CleanupConfig",
+
+    # Local apps
+    "accounts",
+    "authentication",
+    "agents",
+    "datasources",
+    "conversations",
+    "documents",
+    "llm_models",
+    "audit",
+]
+
+MIDDLEWARE = [
+    "corsheaders.middleware.CorsMiddleware",
+    "django.middleware.security.SecurityMiddleware",
+    "whitenoise.middleware.WhiteNoiseMiddleware",
+    "django.contrib.sessions.middleware.SessionMiddleware",
+    "django.middleware.common.CommonMiddleware",
+    "django.middleware.csrf.CsrfViewMiddleware",
+    "django.contrib.auth.middleware.AuthenticationMiddleware",
+    "django.contrib.messages.middleware.MessageMiddleware",
+    "allauth.account.middleware.AccountMiddleware",
+    "django.middleware.clickjacking.XFrameOptionsMiddleware",
+    "audit.middleware.AuditLogMiddleware",
+]
+
+if DEBUG:
+    INSTALLED_APPS.append("debug_toolbar")
+    MIDDLEWARE.insert(0, "debug_toolbar.middleware.DebugToolbarMiddleware")
+    INTERNAL_IPS = ["127.0.0.1"]
+
+ROOT_URLCONF = "chatbot_server.urls"
+WSGI_APPLICATION = "chatbot_server.wsgi.application"
+ASGI_APPLICATION = "chatbot_server.asgi.application"
+
+SITE_ID = 1
+
+# ==============================================================================
+# CORS
+# ==============================================================================
+CORS_ALLOW_CREDENTIALS = True
+CORS_ALLOWED_ORIGINS = _env_list("UI_SERVER", ["http://localhost:5173", "http://127.0.0.1:5173"])
+CORS_EXPOSE_HEADERS = ["Content-Type", "X-Request-Id"]
+
+from corsheaders.defaults import default_headers  # noqa: E402
+CORS_ALLOW_HEADERS = list(default_headers) + ["x-device-id", "x-session-id"]
+
+CSRF_TRUSTED_ORIGINS = _env_list("CSRF_TRUSTED_ORIGINS", [
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+])
+
+
+# ==============================================================================
+# Templates
+# ==============================================================================
+TEMPLATES = [
+    {
+        "BACKEND": "django.template.backends.django.DjangoTemplates",
+        "DIRS": [BASE_DIR / "templates"],
+        "APP_DIRS": True,
+        "OPTIONS": {
+            "context_processors": [
+                "django.template.context_processors.debug",
+                "django.template.context_processors.request",
+                "django.contrib.auth.context_processors.auth",
+                "django.contrib.messages.context_processors.messages",
+            ],
+        },
+    },
+]
+
+
+# ==============================================================================
+# Database — PostgreSQL + pgvector
+# ==============================================================================
+DATABASES = {
+    "default": {
+        "ENGINE": "django.db.backends.postgresql",
+        "NAME": os.environ.get("DB_NAME", "chatbot"),
+        "USER": os.environ.get("DB_USER", "chatbot"),
+        "PASSWORD": os.environ.get("DB_PASSWORD", "chatbot"),
+        "HOST": os.environ.get("DB_HOST", "db"),
+        "PORT": os.environ.get("DB_PORT", "5432"),
+        "CONN_MAX_AGE": 600,
+        "OPTIONS": {"connect_timeout": 10},
+    }
+}
+
+DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
+
+
+# ==============================================================================
+# Redis + Cache + Sessions
+# ==============================================================================
+REDIS_URL = os.environ.get("REDIS_URL", "redis://redis:6379/0")
+
+CACHES = {
+    "default": {
+        "BACKEND": "django_redis.cache.RedisCache",
+        "LOCATION": REDIS_URL,
+        "OPTIONS": {
+            "CLIENT_CLASS": "django_redis.client.DefaultClient",
+        },
+    }
+}
+
+SESSION_ENGINE = "django.contrib.sessions.backends.cache"
+SESSION_CACHE_ALIAS = "default"
+
+
+# ==============================================================================
+# Celery
+# ==============================================================================
+CELERY_BROKER_URL = REDIS_URL
+CELERY_RESULT_BACKEND = "django-db"
+CELERY_CACHE_BACKEND = "default"
+CELERY_BEAT_SCHEDULER = "django_celery_beat.schedulers:DatabaseScheduler"
+CELERY_TASK_SERIALIZER = "json"
+CELERY_RESULT_SERIALIZER = "json"
+CELERY_ACCEPT_CONTENT = ["json"]
+CELERY_TIMEZONE = "Africa/Lagos"
+CELERY_TASK_TRACK_STARTED = True
+CELERY_TASK_TIME_LIMIT = 30 * 60
+CELERY_TASK_SOFT_TIME_LIMIT = 25 * 60
+
+
+# ==============================================================================
+# Authentication
+# ==============================================================================
+AUTH_USER_MODEL = "accounts.User"
+
+AUTHENTICATION_BACKENDS = (
+    "django.contrib.auth.backends.ModelBackend",
+    "allauth.account.auth_backends.AuthenticationBackend",
+)
+
+AUTH_PASSWORD_VALIDATORS = [
+    {"NAME": "django.contrib.auth.password_validation.UserAttributeSimilarityValidator"},
+    {"NAME": "django.contrib.auth.password_validation.MinimumLengthValidator"},
+    {"NAME": "django.contrib.auth.password_validation.CommonPasswordValidator"},
+    {"NAME": "django.contrib.auth.password_validation.NumericPasswordValidator"},
+]
+
+ACCOUNT_LOGIN_METHODS = {"email"}
+ACCOUNT_SIGNUP_FIELDS = ["email*", "password1*", "password2*"]
+ACCOUNT_EMAIL_REQUIRED = True
+ACCOUNT_UNIQUE_EMAIL = True
+ACCOUNT_USER_MODEL_USERNAME_FIELD = "username"
+ACCOUNT_EMAIL_VERIFICATION = "none"
+
+
+# ==============================================================================
+# REST Framework + JWT
+# ==============================================================================
+DEFAULT_RENDERER_CLASSES = ("rest_framework.renderers.JSONRenderer",)
+
+DEFAULT_AUTHENTICATION_CLASSES = (
+    "rest_framework_simplejwt.authentication.JWTAuthentication",
+    "rest_framework.authentication.SessionAuthentication",
+)
+
+REST_FRAMEWORK = {
+    "DEFAULT_RENDERER_CLASSES": DEFAULT_RENDERER_CLASSES,
+    "DEFAULT_AUTHENTICATION_CLASSES": DEFAULT_AUTHENTICATION_CLASSES,
+    "DEFAULT_PAGINATION_CLASS": "rest_framework.pagination.PageNumberPagination",
+    "PAGE_SIZE": 20,
+    "DEFAULT_SCHEMA_CLASS": "drf_spectacular.openapi.AutoSchema",
+    "DEFAULT_PERMISSION_CLASSES": ("rest_framework.permissions.IsAuthenticated",),
+    "DEFAULT_FILTER_BACKENDS": [
+        "django_filters.rest_framework.DjangoFilterBackend",
+        "rest_framework.filters.SearchFilter",
+        "rest_framework.filters.OrderingFilter",
+    ],
+    "DEFAULT_THROTTLE_CLASSES": [
+        "rest_framework.throttling.AnonRateThrottle",
+        "rest_framework.throttling.UserRateThrottle",
+    ],
+    "DEFAULT_THROTTLE_RATES": {
+        "anon": "1000/hour",
+        "user": "5000/hour",
+        "chat": "300/hour",       # chat message send
+        "ingest": "60/hour",      # document upload
+    },
+}
+
+SIMPLE_JWT = {
+    "ACCESS_TOKEN_LIFETIME": timedelta(days=7),
+    "REFRESH_TOKEN_LIFETIME": timedelta(days=30),
+    "ROTATE_REFRESH_TOKENS": True,
+    "BLACKLIST_AFTER_ROTATION": True,
+    "AUTH_HEADER_TYPES": ("Bearer",),
+}
+
+REST_AUTH = {
+    "USE_JWT": True,
+    "JWT_AUTH_COOKIE": "auth-token",
+    "JWT_AUTH_REFRESH_COOKIE": "refresh-token",
+    "JWT_AUTH_SECURE": not DEBUG,
+    "JWT_AUTH_HTTPONLY": True,
+    "JWT_AUTH_SAMESITE": "Lax",
+}
+
+SPECTACULAR_SETTINGS = {
+    "TITLE": "AI Agent Chatbot API",
+    "DESCRIPTION": "LangGraph + LangChain powered agent chatbot with multi-datasource access",
+    "VERSION": "v1",
+    "SERVE_INCLUDE_SCHEMA": False,
+}
+
+
+# ==============================================================================
+# Static & Media
+# ==============================================================================
+STATIC_URL = "/static/"
+STATIC_ROOT = BASE_DIR / "staticfiles"
+STATICFILES_DIRS = [BASE_DIR / "static"] if (BASE_DIR / "static").exists() else []
+
+MEDIA_URL = "/media/"
+MEDIA_ROOT = BASE_DIR / "media"
+
+STORAGES = {
+    "default": {"BACKEND": "django.core.files.storage.FileSystemStorage"},
+    "staticfiles": {"BACKEND": "whitenoise.storage.CompressedStaticFilesStorage"},
+}
+
+
+# ==============================================================================
+# Security
+# ==============================================================================
+SECURE_BROWSER_XSS_FILTER = True
+SECURE_CONTENT_TYPE_NOSNIFF = True
+X_FRAME_OPTIONS = "SAMEORIGIN"
+CSRF_COOKIE_SECURE = not DEBUG
+SESSION_COOKIE_SECURE = not DEBUG
+
+
+# ==============================================================================
+# Internationalization
+# ==============================================================================
+LANGUAGE_CODE = "en-us"
+TIME_ZONE = "Africa/Lagos"
+USE_I18N = True
+USE_TZ = True
+
+
+# ==============================================================================
+# LLM / AGENT CONFIGURATION
+# ==============================================================================
+# Ollama (local models) — preferred for cost reasons
+OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://host.docker.internal:11434")
+OLLAMA_DEFAULT_MODEL = os.environ.get("OLLAMA_DEFAULT_MODEL", "llama3.1:8b")
+OLLAMA_REASONING_MODEL = os.environ.get("OLLAMA_REASONING_MODEL", "llama3.1:70b")
+OLLAMA_SQL_MODEL = os.environ.get("OLLAMA_SQL_MODEL", "codellama:13b")
+OLLAMA_EMBEDDING_MODEL = os.environ.get("OLLAMA_EMBEDDING_MODEL", "nomic-embed-text")
+
+# Cloud providers (fallback)
+OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
+ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
+GOOGLE_API_KEY = os.environ.get("GOOGLE_API_KEY", "")
+
+# LangSmith observability (optional)
+LANGCHAIN_TRACING_V2 = _env_bool("LANGCHAIN_TRACING_V2", False)
+LANGCHAIN_API_KEY = os.environ.get("LANGCHAIN_API_KEY", "")
+LANGCHAIN_PROJECT = os.environ.get("LANGCHAIN_PROJECT", "chatbot-agent")
+
+if LANGCHAIN_TRACING_V2:
+    os.environ["LANGCHAIN_TRACING_V2"] = "true"
+    os.environ["LANGCHAIN_API_KEY"] = LANGCHAIN_API_KEY
+    os.environ["LANGCHAIN_PROJECT"] = LANGCHAIN_PROJECT
+
+# pgvector collection names
+VECTOR_COLLECTION_DOCUMENTS = "documents"
+VECTOR_COLLECTION_QUERY_MEMORY = "query_memory"
+VECTOR_COLLECTION_CONVERSATION_SUMMARIES = "conversation_summaries"
+VECTOR_COLLECTION_SEMANTIC_CACHE = "semantic_cache"
+
+# Agent behavior
+AGENT_MAX_RETRIES = _env_int("AGENT_MAX_RETRIES", 2)
+AGENT_RESPONSE_SCORE_PASS = 0.85
+AGENT_RESPONSE_SCORE_WARN = 0.65
+AGENT_RESPONSE_SCORE_RETRY = 0.40
+AGENT_REFORMULATION_CONFIDENCE_THRESHOLD = 0.60
+AGENT_SEMANTIC_CACHE_SIMILARITY = 0.95  # how close before we reuse a cached answer
+
+# Mutation safety
+AGENT_REQUIRE_APPROVAL_FOR_MUTATIONS = _env_bool("AGENT_REQUIRE_APPROVAL_FOR_MUTATIONS", True)
+AGENT_MAX_ROWS_WITHOUT_EXPLICIT_CONFIRM = _env_int("AGENT_MAX_ROWS_WITHOUT_EXPLICIT_CONFIRM", 100)
+
+

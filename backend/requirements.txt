@@ -1,0 +1,120 @@
+# ==============================================================================
+# Core Django 5
+# ==============================================================================
+Django>=5.0,<5.2
+asgiref>=3.8,<4
+django-cors-headers>=4.3,<5
+django-filter>=24.2,<25
+django-environ>=0.11,<1
+django-redis>=5.4,<6
+django-cleanup>=9,<10
+dj-database-url>=2.3,<3
+django-celery-beat>=2.7,<3
+whitenoise>=6.7,<7
+
+# ==============================================================================
+# DRF + auth
+# ==============================================================================
+djangorestframework>=3.15,<4
+djangorestframework-simplejwt>=5.3,<6
+dj-rest-auth>=7,<8
+drf-spectacular>=0.27,<1
+django-allauth>=65,<66
+
+# ==============================================================================
+# Database — Postgres + pgvector
+# ==============================================================================
+psycopg2-binary>=2.9.9
+pgvector>=0.3,<1
+SQLAlchemy>=2.0,<3
+
+# ==============================================================================
+# Redis + Celery
+# ==============================================================================
+# kombu (celery's transport) requires redis-py>=6.1 now, so pin to the 6.x line.
+redis>=6.1,<7
+hiredis>=3,<4
+celery>=5.4,<6
+django-celery-results>=2.5,<3
+flower>=2,<3
+
+# ==============================================================================
+# LangGraph + LangChain — let pip resolve compatible minor versions
+# ==============================================================================
+langgraph>=0.2.50,<0.3
+langgraph-checkpoint>=2,<3
+langchain>=0.3,<0.4
+langchain-core>=0.3,<0.4
+langchain-community>=0.3,<0.4
+langchain-text-splitters>=0.3,<0.4
+
+# LLM providers
+langchain-ollama>=0.2,<0.3
+langchain-openai>=0.2,<0.3
+langchain-anthropic>=0.3,<0.4
+ollama>=0.4,<1
+
+# Embeddings / vector store helpers
+langchain-postgres>=0.0.12,<0.1
+
+# ==============================================================================
+# Document processing (lightweight — skip `unstructured` to avoid heavy deps)
+# ==============================================================================
+pypdf>=5,<6
+python-docx>=1.1,<2
+openpyxl>=3.1,<4
+beautifulsoup4>=4.12,<5
+markdown>=3.7,<4
+tiktoken>=0.8,<1
+
+# ==============================================================================
+# Non-Postgres connectors (install what you need)
+# ==============================================================================
+pymongo>=4.10,<5
+pymysql>=1.1,<2
+# elasticsearch and pyodbc intentionally omitted — they require system libs
+# not in the base image. Add them back when you need them and rebuild.
+
+# ==============================================================================
+# Data analytics
+# ==============================================================================
+# numpy range covers both langchain's <2 constraint on py3.11 and >=1.26 for py3.12+.
+# Using py3.12 (see Dockerfile) so numpy 2.x resolves cleanly.
+numpy>=1.26,<3
+pandas>=2.2,<3
+
+# ==============================================================================
+# HTTP
+# ==============================================================================
+requests>=2.32,<3
+httpx>=0.27,<1
+httpcore>=1,<2
+
+# ==============================================================================
+# Utilities
+# ==============================================================================
+python-dotenv>=1,<2
+python-dateutil>=2.9,<3
+pytz>=2024.1
+PyJWT>=2.10,<3
+cryptography>=43,<46
+Pillow>=10,<12
+pydantic>=2.9,<3
+orjson>=3.10,<4
+PyYAML>=6,<7
+tenacity>=8.5,<10
+tqdm>=4.66,<5
+
+# ==============================================================================
+# Development / testing
+# ==============================================================================
+django-debug-toolbar>=4.4,<5
+pytest>=8,<9
+pytest-django>=4.9,<5
+
+# ==============================================================================
+# Production server
+# ==============================================================================
+gunicorn>=23,<24
+uvicorn[standard]>=0.30,<1
+sentry-sdk>=2,<3

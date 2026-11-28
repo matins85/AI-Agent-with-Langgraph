@@ -1,0 +1,270 @@
+"""SQLAlchemy-based connector for Postgres, MySQL, SQLite, MSSQL."""
+from __future__ import annotations
+from typing import Any, Dict, List, Optional
+from urllib.parse import quote_plus
+
+from sqlalchemy import create_engine, text, inspect
+from sqlalchemy.engine import Engine
+from sqlalchemy.exc import SQLAlchemyError
+
+from datasources.models import DataSource, DataSourceType
+from .base import BaseConnector
+
+
+class SQLConnector(BaseConnector):
+    """One SQLAlchemy engine per data source. Pooled by default."""
+
+    def __init__(self, datasource: DataSource):
+        super().__init__(datasource)
+        self._engine: Optional[Engine] = None
+
+    # ------------------------------------------------------------------
+    # Engine lifecycle
+    # ------------------------------------------------------------------
+    @property
+    def engine(self) -> Engine:
+        if self._engine is None:
+            self._engine = self._build_engine()
+        return self._engine
+
+    def _build_engine(self) -> Engine:
+        if self.datasource.connection_string:
+            url = self.datasource.connection_string
+        else:
+            url = self._build_url()
+        # future=True + pool_pre_ping gives us better failure handling
+        return create_engine(
+            url,
+            pool_size=2,
+            max_overflow=3,
+            pool_pre_ping=True,
+            pool_recycle=1800,
+            future=True,
+        )
+
+    def _build_url(self) -> str:
+        ds = self.datasource
+        user = quote_plus(ds.username or "")
+        pwd = quote_plus(ds.password or "")
+        host = ds.host or "localhost"
+        port = ds.port or self._default_port()
+        db = ds.database_name or ""
+        driver = self._sqlalchemy_driver()
+        auth = f"{user}:{pwd}@" if user else ""
+        return f"{driver}://{auth}{host}:{port}/{db}"
+
+    def _default_port(self) -> int:
+        return {
+            DataSourceType.POSTGRES: 5432,
+            DataSourceType.MYSQL: 3306,
+            DataSourceType.MSSQL: 1433,
+            DataSourceType.SQLITE: 0,
+        }[self.datasource.type]
+
+    def _sqlalchemy_driver(self) -> str:
+        return {
+            DataSourceType.POSTGRES: "postgresql+psycopg2",
+            DataSourceType.MYSQL: "mysql+pymysql",
+            DataSourceType.MSSQL: "mssql+pyodbc",
+            DataSourceType.SQLITE: "sqlite",
+        }[self.datasource.type]
+
+    def close(self):
+        if self._engine is not None:
+            self._engine.dispose()
+            self._engine = None
+
+    # ------------------------------------------------------------------
+    # BaseConnector interface
+    # ------------------------------------------------------------------
+    def test(self) -> Dict[str, Any]:
+        try:
+            with self.engine.connect() as conn:
+                version = conn.execute(text(self._version_sql())).scalar()
+            return {"success": True, "version": str(version or "unknown")}
+        except SQLAlchemyError as exc:
+            return {"success": False, "error": str(exc.__cause__ or exc)[:500]}
+        except Exception as exc:
+            return {"success": False, "error": f"{exc.__class__.__name__}: {exc}"[:500]}
+
+    def _version_sql(self) -> str:
+        if self.datasource.type == DataSourceType.MSSQL:
+            return "SELECT @@VERSION"
+        if self.datasource.type == DataSourceType.SQLITE:
+            return "SELECT sqlite_version()"
+        return "SELECT version()"
+
+    def list_tables(self) -> List[Dict[str, str]]:
+        """Return every user-facing table across every schema."""
+        inspector = inspect(self.engine)
+        tables: List[Dict[str, str]] = []
+        for schema in self._user_schemas(inspector):
+            for name in inspector.get_table_names(schema=schema):
+                tables.append({"schema": schema or "", "name": name})
+            for name in inspector.get_view_names(schema=schema):
+                tables.append({"schema": schema or "", "name": name})
+        return tables
+
+    def _user_schemas(self, inspector) -> List[Optional[str]]:
+        all_schemas = inspector.get_schema_names()
+        if self.datasource.type == DataSourceType.POSTGRES:
+            return [s for s in all_schemas
+                    if s not in {"information_schema", "pg_catalog", "pg_toast"}
+                    and not s.startswith("pg_")]
+        if self.datasource.type == DataSourceType.MYSQL:
+            return [s for s in all_schemas
+                    if s not in {"information_schema", "mysql", "performance_schema", "sys"}]
+        if self.datasource.type == DataSourceType.MSSQL:
+            return [s for s in all_schemas
+                    if s not in {"INFORMATION_SCHEMA", "sys", "guest"}]
+        return [None] if self.datasource.type == DataSourceType.SQLITE else all_schemas
+
+    def inspect_table(self, schema: str, table: str) -> Dict[str, Any]:
+        inspector = inspect(self.engine)
+        schema_arg = schema or None
+        columns = inspector.get_columns(table, schema=schema_arg)
+        pk = inspector.get_pk_constraint(table, schema=schema_arg).get("constrained_columns", [])
+        fks = inspector.get_foreign_keys(table, schema=schema_arg)
+        indexes = inspector.get_indexes(table, schema=schema_arg)
+
+        fk_map: Dict[str, str] = {}
+        for fk in fks:
+            for local, remote in zip(fk.get("constrained_columns", []),
+                                     fk.get("referred_columns", [])):
+                ref_schema = fk.get("referred_schema") or ""
+                ref_table = fk.get("referred_table")
+                prefix = f"{ref_schema}." if ref_schema else ""
+                fk_map[local] = f"{prefix}{ref_table}.{remote}"
+
+        return {
+            "columns": [
+                {
+                    "name": c["name"],
+                    "type": str(c["type"]),
+                    "nullable": bool(c.get("nullable", True)),
+                    "default": str(c.get("default")) if c.get("default") is not None else None,
+                    "is_primary_key": c["name"] in pk,
+                    "is_foreign_key": c["name"] in fk_map,
+                    "foreign_key_ref": fk_map.get(c["name"], ""),
+                }
+                for c in columns
+            ],
+            "indexes": [
+                {"name": i["name"], "columns": i["column_names"], "unique": i.get("unique", False)}
+                for i in indexes
+            ],
+        }
+
+    def sample_rows(self, schema: str, table: str, limit: int = 5) -> List[Dict[str, Any]]:
+        qualified = self._qualify(schema, table)
+        sql = f"SELECT * FROM {qualified} LIMIT :lim"
+        if self.datasource.type == DataSourceType.MSSQL:
+            sql = f"SELECT TOP :lim * FROM {qualified}"
+        with self.engine.connect() as conn:
+            result = conn.execute(text(sql), {"lim": limit})
+            cols = list(result.keys())
+            rows = [dict(zip(cols, row)) for row in result.fetchall()]
+        return [_coerce_json_safe(r) for r in rows]
+
+    def execute(
+        self,
+        query: str,
+        parameters: Optional[Dict[str, Any]] = None,
+        limit: int = 1000,
+    ) -> Dict[str, Any]:
+        with self.engine.connect() as conn:
+            result = conn.execute(text(query), parameters or {})
+            if result.returns_rows:
+                cols = list(result.keys())
+                rows = [dict(zip(cols, row)) for row in result.fetchmany(limit)]
+                return {
+                    "columns": cols,
+                    "rows": [_coerce_json_safe(r) for r in rows],
+                    "rowcount": result.rowcount if result.rowcount >= 0 else len(rows),
+                    "truncated": len(rows) == limit,
+                }
+            return {"columns": [], "rows": [], "rowcount": result.rowcount, "truncated": False}
+
+    # ------------------------------------------------------------------
+    # Helpers
+    # ------------------------------------------------------------------
+    def _qualify(self, schema: str, table: str) -> str:
+        quote = '"' if self.datasource.type != DataSourceType.MYSQL else "`"
+        parts = []
+        if schema:
+            parts.append(f"{quote}{schema}{quote}")
+        parts.append(f"{quote}{table}{quote}")
+        return ".".join(parts)
+
+    def column_statistics(self, schema: str, table: str, column: str,
+                          data_type: str) -> Dict[str, Any]:
+        """Gather min/max/avg/null%/distinct for a single column.
+
+        Kept intentionally conservative — a full ANALYZE is too expensive
+        to run on every column for very large tables; we do the fast queries
+        only. The nightly profiler can run deeper stats.
+        """
+        qualified = self._qualify(schema, table)
+        column_quoted = f'"{column}"'
+        if self.datasource.type == DataSourceType.MYSQL:
+            column_quoted = f"`{column}`"
+
+        is_numeric = any(k in data_type.lower()
+                         for k in ("int", "decimal", "numeric", "float", "double", "real"))
+        is_datetime = any(k in data_type.lower() for k in ("date", "time", "timestamp"))
+
+        stats: Dict[str, Any] = {}
+        try:
+            with self.engine.connect() as conn:
+                total = conn.execute(text(f"SELECT COUNT(*) FROM {qualified}")).scalar() or 0
+                nulls = conn.execute(
+                    text(f"SELECT COUNT(*) FROM {qualified} WHERE {column_quoted} IS NULL")
+                ).scalar() or 0
+                stats["row_count"] = total
+                stats["null_count"] = nulls
+                stats["null_percentage"] = round((nulls / total * 100), 2) if total else 0.0
+
+                if is_numeric and total > 0:
+                    agg = conn.execute(text(
+                        f"SELECT MIN({column_quoted}), MAX({column_quoted}), AVG({column_quoted}) "
+                        f"FROM {qualified}"
+                    )).fetchone()
+                    if agg:
+                        stats.update(min=_j(agg[0]), max=_j(agg[1]), avg=_j(agg[2]))
+                elif is_datetime and total > 0:
+                    agg = conn.execute(text(
+                        f"SELECT MIN({column_quoted}), MAX({column_quoted}) FROM {qualified}"
+                    )).fetchone()
+                    if agg:
+                        stats.update(min=_j(agg[0]), max=_j(agg[1]))
+                else:
+                    distinct = conn.execute(text(
+                        f"SELECT COUNT(DISTINCT {column_quoted}) FROM {qualified}"
+                    )).scalar() or 0
+                    stats["distinct_count"] = distinct
+                    # If low-cardinality, grab the distribution
+                    if 0 < distinct <= 20 and total > 0:
+                        dist = conn.execute(text(
+                            f"SELECT {column_quoted}, COUNT(*) FROM {qualified} "
+                            f"GROUP BY {column_quoted} ORDER BY COUNT(*) DESC"
+                        )).fetchall()
+                        stats["distribution"] = {
+                            str(_j(row[0])): round((row[1] / total * 100), 2)
+                            for row in dist
+                        }
+        except SQLAlchemyError:
+            # Column-level stats are best-effort — move on if a type doesn't cooperate
+            pass
+        return stats
+
+
+def _j(value):
+    if value is None:
+        return None
+    if isinstance(value, (int, float, str, bool)):
+        return value
+    return str(value)
+
+
+def _coerce_json_safe(row: Dict[str, Any]) -> Dict[str, Any]:
+    return {k: _j(v) for k, v in row.items()}

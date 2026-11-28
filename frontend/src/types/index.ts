@@ -1,0 +1,137 @@
+// ===== Agent streaming event types =====
+export type AgentEventType =
+  | 'open'
+  | 'conversation'
+  | 'step'
+  | 'tool_call'
+  | 'token'
+  | 'approval_required'
+  | 'complete'
+  | 'error'
+  | 'close'
+
+export type StepStatus = 'running' | 'complete' | 'failed' | 'skipped'
+
+export interface AgentStepEvent {
+  type: 'step'
+  node: string
+  status: StepStatus
+  summary?: string
+  timestamp: number
+  [key: string]: any
+}
+
+export interface ToolCallEvent {
+  type: 'tool_call'
+  tool: string
+  input: any
+  output?: any
+  timestamp: number
+}
+
+export interface TokenEvent {
+  type: 'token'
+  content: string
+  timestamp: number
+}
+
+export interface CompleteEvent {
+  type: 'complete'
+  message_id: string
+  conversation_id: string
+}
+
+export interface ApprovalRequiredEvent {
+  type: 'approval_required'
+  approval_id: string
+  action_type: 'insert' | 'update' | 'delete' | 'api_call'
+  target: string
+  planned_query: string
+  affected_rows_preview: any[]
+  estimated_affected_count: number
+}
+
+export type AgentEvent =
+  | AgentStepEvent
+  | ToolCallEvent
+  | TokenEvent
+  | CompleteEvent
+  | ApprovalRequiredEvent
+  | { type: 'open' | 'close' | 'error' | 'conversation'; [key: string]: any }
+
+// ===== Domain models =====
+export interface User {
+  id: number
+  email: string
+  username: string
+  show_agent_thinking: boolean
+  preferred_llm_model?: number | null
+}
+
+export interface Conversation {
+  id: string
+  title: string
+  summary: string
+  is_archived: boolean
+  is_pinned: boolean
+  message_count: number
+  last_message_at?: string
+  created_at: string
+  updated_at: string
+}
+
+export interface Message {
+  id: string
+  conversation: string
+  role: 'user' | 'assistant' | 'system' | 'tool'
+  content: string
+  original_query?: string
+  reformulated_query?: string
+  scores?: Record<string, number>
+  attachments?: any[]
+  rating?: number | null
+  steps?: AgentStep[]
+  created_at: string
+}
+
+export interface AgentStep {
+  id: string
+  node_name: string
+  status: StepStatus
+  summary: string
+  details: Record<string, any>
+  tool_name?: string
+  tool_input?: any
+  tool_output?: any
+  started_at: string
+  completed_at?: string
+  duration_ms?: number
+}
+
+export interface DataSource {
+  id: string
+  name: string
+  description: string
+  type: string
+  access_level: string
+  host: string
+  port?: number
+  database_name: string
+  is_active: boolean
+  last_connection_status: string
+  last_schema_sync?: string
+  table_count: number
+  created_at: string
+}
+
+export interface LLMModel {
+  id: number
+  name: string
+  provider: 'ollama' | 'openai' | 'anthropic' | 'google' | 'custom'
+  model_id: string
+  role: string
+  priority: number
+  is_active: boolean
+  last_health_status: string
+  last_latency_ms?: number
+}
