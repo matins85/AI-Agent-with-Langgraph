@@ -147,7 +147,8 @@ def _route_preamble_from_router(state: AgentState) -> str:
     candidates instead of guessing at an id.
     """
     intent = state.get("intent", "read")
-    if state.get("reformulation_confidence", 1.0) < 0.6:
+    from django.conf import settings as _settings
+    if state.get("reformulation_confidence", 1.0) < _settings.AGENT_REFORMULATION_CONFIDENCE_THRESHOLD:
         return "END"
     return {
         "read": "retrieve",
@@ -423,12 +424,16 @@ def _render_context(state: AgentState) -> str:
             "yourself — the user must confirm first.]"
         )
 
+    # Feed every retrieved chunk to the LLM. The retrieval layer has
+    # already decided how many to pull — the response LLM is better
+    # placed to decide which are relevant than any hardcoded cap here.
+    # The real ceiling is the model's context window (OLLAMA_MAX_CTX).
     for ctx in state.get("retrieved_context") or []:
         if ctx["kind"] == "documents":
-            for item in ctx["items"][:4]:
+            for item in ctx["items"]:
                 parts.append(
                     f"[Doc: {item['document_title']}, p.{item.get('page_number', '?')}]\n"
-                    f"{item['content'][:800]}"
+                    f"{item['content']}"
                 )
         elif ctx["kind"] == "sql_plan":
             for item in ctx["items"]:
@@ -440,10 +445,14 @@ def _render_context(state: AgentState) -> str:
     for e in state.get("executed_queries") or []:
         result = e.get("result", {})
         if result.get("rows"):
-            preview = result["rows"][:15]
+            # Feed EVERY row to the LLM, not a 15-row sample. If the
+            # executor had to truncate (cap=10000), the row count will
+            # reflect that; otherwise the LLM sees the full result set
+            # and can list everything the user asked for.
             parts.append(
-                f"[Query returned {result.get('rowcount')} rows]\n"
-                f"{json.dumps(preview, indent=2, default=str)}"
+                f"[Query returned {result.get('rowcount')} rows"
+                f"{' (truncated)' if result.get('truncated') else ''}]\n"
+                f"{json.dumps(result['rows'], indent=2, default=str)}"
             )
 
     # Mutation result (after approval was granted and execute_mutation ran).

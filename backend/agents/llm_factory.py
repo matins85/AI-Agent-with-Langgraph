@@ -38,8 +38,14 @@ def get_llm_instance(model: LLMModel):
         # 4 doc chunks + a long answer. Admins who truly need more can
         # override via the env var below.
         import os
-        max_ctx = int(os.environ.get("OLLAMA_MAX_CTX", "1048576"))
-        num_ctx = min(model.context_window or 1048576, max_ctx)
+        # Precedence: OLLAMA_MAX_CTX env var (if set) overrides everything,
+        # otherwise use the admin-configured context_window on the LLMModel
+        # row, otherwise 8192. Larger = fits more context but uses more RAM.
+        env_ctx = os.environ.get("OLLAMA_MAX_CTX")
+        if env_ctx:
+            num_ctx = int(env_ctx)
+        else:
+            num_ctx = model.context_window or 8192
 
         # Per-request timeout. Without this an Ollama call that hangs
         # (model loading, OOM, swap thrashing, a dead TCP connection)

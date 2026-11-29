@@ -40,6 +40,40 @@ def process_document(document_id: str):
     doc.error_message = ""
     doc.save(update_fields=["status", "error_message"])
 
+    # ---- Tabular shortcut ------------------------------------------------
+    # Excel / CSV / TSV / Parquet / JSON (flat array) go straight into
+    # Postgres as real tables so the SQL agent can query them exactly
+    # and exhaustively — no text chunks, no embedding noise, no
+    # hallucinated counts.
+    from .tabular_ingest import is_tabular_candidate
+    if is_tabular_candidate(doc.file.path):
+        try:
+            from .tabular_ingest import ingest_tabular
+            summary = ingest_tabular(doc)
+            doc.status = "ready"
+            doc.chunk_count = summary["row_count"]
+            doc.page_count = None
+            doc.error_message = (
+                f"Imported as table "
+                f"{summary['schema']}.{summary['table']} "
+                f"({summary['row_count']:,} rows, "
+                f"{len(summary['columns'])} columns). "
+                f"Ask the agent about this data as you would any database."
+            )
+            doc.save(update_fields=[
+                "status", "chunk_count", "page_count", "error_message",
+            ])
+            logger.info("Imported %s as %s.%s (%d rows)", doc.title,
+                        summary["schema"], summary["table"], summary["row_count"])
+            return {"table": f"{summary['schema']}.{summary['table']}",
+                    "rows": summary["row_count"]}
+        except Exception as exc:
+            logger.exception("Tabular ingest failed for %s", doc.title)
+            doc.status = "failed"
+            doc.error_message = f"Tabular ingest failed: {exc}"[:500]
+            doc.save(update_fields=["status", "error_message"])
+            return {"error": str(exc)[:300]}
+
     try:
         text, page_count = _extract_text(doc.file.path, doc.mime_type)
         text = _sanitize_text(text)
@@ -113,6 +147,13 @@ def _extract_text(path: str, mime: str) -> tuple[str, int | None]:
         return _extract_pdf(path)
     if suffix == ".docx" or "wordprocessingml" in mime:
         return _extract_docx(path), None
+    if suffix == ".pptx" or "presentationml" in mime:
+        return _extract_pptx(path)
+    if suffix in {".html", ".htm"} or "html" in mime:
+        return _extract_html(path), None
+    if suffix == ".json":
+        # Nested JSON (tabular would have been handled above) — dump as text
+        return Path(path).read_text(encoding="utf-8", errors="ignore"), None
     if suffix in {".xlsx", ".xlsm"} or "spreadsheet" in mime:
         return _extract_xlsx(path)
     if suffix == ".xls" or "excel" in mime or "ms-excel" in mime:
@@ -228,6 +269,44 @@ def _extract_csv(path: str) -> str:
 # ======================================================================
 # Sanitization — stop NUL bytes and other junk from reaching Postgres
 # ======================================================================
+def _extract_pptx(path: str) -> tuple[str, int]:
+    """One text block per slide, with slide numbers so the LLM can cite them."""
+    try:
+        from pptx import Presentation
+    except ImportError as exc:
+        raise ValueError(
+            "PPTX support needs the python-pptx package. "
+            "Install it in the ingest container, or re-save the file as PDF."
+        ) from exc
+    pres = Presentation(path)
+    slides = []
+    for i, slide in enumerate(pres.slides, start=1):
+        bits = []
+        for shape in slide.shapes:
+            if hasattr(shape, "text") and shape.text.strip():
+                bits.append(shape.text.strip())
+        if bits:
+            slides.append(f"[slide {i}]\n" + "\n".join(bits))
+    return "\n\n".join(slides), len(pres.slides)
+
+
+def _extract_html(path: str) -> str:
+    """Visible text only — stripping scripts, styles, nav chrome."""
+    try:
+        from bs4 import BeautifulSoup
+    except ImportError:
+        # Fallback: naive regex strip
+        import re as _re
+        raw = Path(path).read_text(encoding="utf-8", errors="ignore")
+        raw = _re.sub(r"<script[^>]*>.*?</script>", " ", raw, flags=_re.S | _re.I)
+        raw = _re.sub(r"<style[^>]*>.*?</style>",  " ", raw, flags=_re.S | _re.I)
+        return _re.sub(r"<[^>]+>", " ", raw)
+    soup = BeautifulSoup(Path(path).read_text(encoding="utf-8", errors="ignore"), "html.parser")
+    for tag in soup(["script", "style", "nav", "footer", "aside"]):
+        tag.decompose()
+    return soup.get_text(separator="\n", strip=True)
+
+
 def _sanitize_text(text: str) -> str:
     """Strip NUL bytes and other non-printable control chars.
 

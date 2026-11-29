@@ -104,7 +104,7 @@ def _keyword_route(msg: str, lower: str) -> Dict[str, Any] | None:
             "intent": "chitchat",
             "reformulated_message": msg,
             "reformulation_confidence": 1.0,
-        }
+            }
 
     # 2. Super-short message with no data words = chitchat
     if len(msg) < 8:
@@ -112,7 +112,7 @@ def _keyword_route(msg: str, lower: str) -> Dict[str, Any] | None:
             "intent": "chitchat",
             "reformulated_message": msg,
             "reformulation_confidence": 0.95,
-        }
+            }
 
     # 3. First-word routing — covers most real questions.
     words = _WORD_RE.findall(lower)
@@ -124,19 +124,19 @@ def _keyword_route(msg: str, lower: str) -> Dict[str, Any] | None:
             "intent": "mutation",
             "reformulated_message": msg,
             "reformulation_confidence": 0.9,
-        }
+            }
     if first in ANALYTICS_STARTERS:
         return {
             "intent": "analytics",
             "reformulated_message": msg,
             "reformulation_confidence": 0.9,
-        }
+            }
     if first in READ_STARTERS or msg.endswith("?"):
         return {
             "intent": "read",
             "reformulated_message": msg,
             "reformulation_confidence": 0.9,
-        }
+            }
 
     # No rule matched — ambiguous. Let the LLM decide.
     return None
@@ -192,7 +192,7 @@ def fast_router(state: Dict[str, Any]) -> Dict[str, Any]:
             "intent": intent,
             "reformulated_message": parsed.get("reformulated", msg),
             "reformulation_confidence": float(parsed.get("confidence", 0.85)),
-        }
+            }
 
     return run_node("fast_router", "Understanding question", _work, state)
 
@@ -200,7 +200,8 @@ def fast_router(state: Dict[str, Any]) -> Dict[str, Any]:
 def route_from_fast_router(state: Dict[str, Any]) -> str:
     """Conditional edge: where to go after fast_router."""
     intent = state.get("intent", "read")
-    if state.get("reformulation_confidence", 1.0) < 0.6:
+    from django.conf import settings
+    if state.get("reformulation_confidence", 1.0) < settings.AGENT_REFORMULATION_CONFIDENCE_THRESHOLD:
         return "response_generator"  # clarification path
     return {
         "read": "retrieve",

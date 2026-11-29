@@ -74,10 +74,10 @@ def _render_context(state: Dict[str, Any]) -> str:
 
     for ctx in state.get("retrieved_context") or []:
         if ctx["kind"] == "documents":
-            for item in ctx["items"][:4]:
+            for item in ctx["items"]:
                 parts.append(
                     f"[Doc: {item['document_title']}, p.{item.get('page_number', '?')}]\n"
-                    f"{item['content'][:800]}"
+                    f"{item['content']}"
                 )
         elif ctx["kind"] == "sql_plan":
             for item in ctx["items"]:
@@ -89,10 +89,10 @@ def _render_context(state: Dict[str, Any]) -> str:
     for e in state.get("executed_queries") or []:
         result = e.get("result", {})
         if result.get("rows"):
-            preview = result["rows"][:15]
             parts.append(
-                f"[Query returned {result.get('rowcount')} rows]\n"
-                f"{json.dumps(preview, indent=2, default=str)}"
+                f"[Query returned {result.get('rowcount')} rows"
+                f"{' (truncated)' if result.get('truncated') else ''}]\n"
+                f"{json.dumps(result['rows'], indent=2, default=str)}"
             )
 
     return "\n\n".join(parts) if parts else "(no retrieved context)"

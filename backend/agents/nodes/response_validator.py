@@ -75,6 +75,20 @@ def response_validator(state: Dict[str, Any]) -> Dict[str, Any]:
             scores["numerical_accuracy"] = 0.0
             scores["overall"] = round(scores["overall"] * 0.6, 3)
 
+        # Tier the overall score against the configured thresholds so the
+        # UI (and any downstream retry logic) can display pass/warn/retry
+        # without duplicating the cutoffs.
+        from django.conf import settings
+        o = scores["overall"]
+        if o >= settings.AGENT_RESPONSE_SCORE_PASS:
+            scores["tier"] = "pass"
+        elif o >= settings.AGENT_RESPONSE_SCORE_WARN:
+            scores["tier"] = "warn"
+        elif o >= settings.AGENT_RESPONSE_SCORE_RETRY:
+            scores["tier"] = "low"
+        else:
+            scores["tier"] = "retry"
+
         return {"scores": scores, "validator_notes": parsed.get("notes", "")}
 
     return run_node("response_validator",

@@ -63,6 +63,8 @@ def generate_sql(
     question: str,
     datasource_ids: Optional[List[str]] = None,
     mode: str = "read",
+    hint_tables: Optional[List[str]] = None,
+    exhaustive: bool = False,
 ) -> Dict[str, Any]:
     """Produce a SQL query for the question, grounded in Schema Intelligence."""
     tables = find_relevant_tables(question, datasource_ids=datasource_ids, limit=5)
@@ -83,7 +85,7 @@ def generate_sql(
         return {"success": False, "error": "Data source gone"}
 
     schema_context = _render_schema_context(tables)
-    prompt = _build_sql_prompt(question, datasource, schema_context, mode)
+    prompt = _build_sql_prompt(question, datasource, schema_context, mode, exhaustive)
 
     from agents.llm_factory import get_llm_for_role
     from llm_models.models import LLMRole
@@ -142,6 +144,7 @@ def generate_sql(
         "datasource_name": datasource.name,
         "operation": operation,
         "tables_used": [f"{t['schema']}.{t['table']}" if t["schema"] else t["table"] for t in tables],
+        "exhaustive": exhaustive,
     }
 
 
@@ -257,7 +260,8 @@ def _fetch_columns(table_id: int) -> List[Dict[str, Any]]:
 
 
 def _build_sql_prompt(question: str, datasource: DataSource,
-                      schema_context: str, mode: str) -> str:
+                      schema_context: str, mode: str,
+                      exhaustive: bool = False) -> str:
     dialect = {
         "postgres": "PostgreSQL",
         "mysql": "MySQL",
@@ -265,6 +269,19 @@ def _build_sql_prompt(question: str, datasource: DataSource,
         "sqlite": "SQLite",
     }.get(datasource.type, datasource.type)
 
+    # Teach the SQL LLM to judge for itself whether a LIMIT belongs on
+    # the query. We no longer mark "exhaustive" from a keyword list — the
+    # LLM reading the user's question is in a better position to decide
+    # than any keyword heuristic we'd write.
+    exhaustive_rule = (
+        "- Return ALL matching rows by default. Only add LIMIT when the "
+        "user clearly asked for a sample ('top 10', 'first few', "
+        "'show me 5 examples'). For questions that ask for a list, a "
+        "count, an aggregate, or anything exhaustive by nature, do NOT "
+        "add LIMIT — the executor will cap at a safe ceiling. Always "
+        "add ORDER BY a stable column (primary key or name) when there "
+        "is no explicit ordering in the question."
+    )
     mode_guidance = ""
     if mode == "read":
         mode_guidance = ("You MUST write a read-only query (SELECT only). "
@@ -286,6 +303,7 @@ Rules:
 - Respect every GOTCHA listed above — they are non-negotiable.
 - Prefer the sample queries as templates when the question matches their shape.
 - Keep the query concise; no comments or explanation.
+{exhaustive_rule}
 
 Values:
 - Use ONLY literal values the user actually provided in their question,

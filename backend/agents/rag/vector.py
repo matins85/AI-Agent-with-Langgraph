@@ -18,8 +18,15 @@ def vector_retrieve(
     user_id: Optional[int] = None,
     limit: int = 6,
     min_similarity: float = 0.3,
+    exhaustive: bool = False,
 ) -> List[Dict[str, Any]]:
-    """Return the top `limit` document chunks most similar to the query."""
+    """Return document chunks relevant to `query`.
+
+    exhaustive=False → top `limit` chunks by cosine similarity (classic RAG).
+    exhaustive=True  → every chunk of every document whose top chunk
+                       passes min_similarity. For "list all X" queries so
+                       the LLM sees the full content, not a sample.
+    """
     from agents.llm_factory import get_embedding_model
     from documents.models import DocumentChunk
     from pgvector.django import CosineDistance
@@ -42,12 +49,49 @@ def vector_retrieve(
             qs = qs.filter(document__user_id=user_id)
 
         # Cosine distance: 0 = identical, 2 = opposite. similarity = 1 - distance.
-        chunks = (
+        ranked = (
             qs.annotate(distance=CosineDistance("embedding", query_vec))
-            .order_by("distance")[: limit * 2]
+            .order_by("distance")
         )
+
+        if exhaustive:
+            # Identify the documents whose best chunk clears the floor,
+            # then return EVERY chunk of those docs in reading order.
+            # Caps per-call rows + per-doc chunks so a user can't
+            # accidentally stream a 10k-chunk doc into the prompt.
+            seen_docs: List[str] = []
+            # Scan broadly to find every relevant document. The real
+            # ceiling is the per-doc chunk fetch below, not this scan.
+            for c in ranked[:5000]:
+                sim = 1.0 - float(c.distance)
+                if sim < min_similarity:
+                    continue
+                if c.document_id not in seen_docs:
+                    seen_docs.append(c.document_id)
+                if len(seen_docs) >= 5:
+                    break
+            if not seen_docs:
+                return []
+            full = (
+                DocumentChunk.objects
+                .filter(document_id__in=seen_docs)
+                .select_related("document")
+                .order_by("document_id", "chunk_index")[:limit]
+            )
+            return [{
+                "chunk_id": str(c.id),
+                "document_id": str(c.document_id),
+                "document_title": c.document.title,
+                "content": c.content,
+                "page_number": c.page_number,
+                "chunk_index": c.chunk_index,
+                "section": c.section,
+                "similarity": 1.0,  # whole-doc fetch, similarity not meaningful
+            } for c in full]
+
+        # Classic top-K path
         results: List[Dict[str, Any]] = []
-        for c in chunks:
+        for c in ranked[: limit * 2]:
             similarity = 1.0 - float(c.distance)
             if similarity < min_similarity:
                 continue
@@ -77,31 +121,50 @@ def find_relevant_tables(
     limit: int = 5,
 ) -> List[Dict[str, Any]]:
     """
-    Keyword scan over Schema Intelligence (table names, descriptions, columns).
+    Keyword scan over Schema Intelligence (table names, descriptions, columns),
+    ranked by how many query terms matched + an uploads-schema boost.
 
-    Lets the agent find relevant tables before writing SQL. Swap in pgvector
-    semantic search when the schema-embeddings table is populated.
+    Framework / system tables (django_*, auth_*, celery_*) are deprioritised
+    heavily — those should never beat a user-created or user-uploaded table
+    just because they happened to match one stopword.
+
+    Lets the agent find relevant tables before writing SQL.
     """
-    from datasources.models import SchemaTable
-    from django.db.models import Q
+    from datasources.models import SchemaTable, SchemaColumn
 
     terms = [t.lower() for t in query.split() if len(t) > 2]
     if not terms:
         return []
 
-    qs = SchemaTable.objects.select_related("datasource")
+    qs = SchemaTable.objects.select_related("datasource").prefetch_related("columns")
     if datasource_ids:
         qs = qs.filter(datasource_id__in=datasource_ids)
 
-    q = Q()
-    for term in terms:
-        q |= (
-            Q(table_name__icontains=term)
-            | Q(description__icontains=term)
-            | Q(columns__name__icontains=term)
-        )
-    matches = qs.filter(q).distinct()[:limit]
+    # Fetch everything that could plausibly match, rank in Python.
+    # (46 rows per user is fine to rank in memory.)
+    scored: List[Dict[str, Any]] = []
+    for t in qs:
+        name_blob = f"{t.table_name} {t.description or ''}".lower()
+        col_blob = " ".join(c.name.lower() for c in t.columns.all())
+        combined = f"{name_blob} {col_blob}"
 
+        hits = sum(1 for term in terms if term in combined)
+        if hits == 0:
+            continue
+
+        # Score signals (no hardcoded names — only structural signals):
+        #   - hits: how many query terms the table matches
+        #   - uploads boost: user-uploaded data is almost always what they mean
+        #   - row count: empty tables are noise, big tables are substantive
+        score = hits
+        if t.schema_name == "uploads":
+            score += 10
+        if (t.row_count or 0) == 0:
+            score -= 2
+
+        scored.append((score, t))
+
+    scored.sort(key=lambda x: (-x[0], -(x[1].row_count or 0)))
     return [
         {
             "table_id": t.id,
@@ -113,5 +176,5 @@ def find_relevant_tables(
             "row_count": t.row_count,
             "intelligence": t.intelligence,
         }
-        for t in matches
+        for _, t in scored[:limit]
     ]

@@ -21,27 +21,26 @@ def analytics_execute(state: Dict[str, Any]) -> Dict[str, Any]:
             numeric_cols = [c for c in cols if _looks_numeric(rows[0].get(c))]
             categorical_cols = [c for c in cols if c not in numeric_cols]
 
-            # Always attach the table
-            attachments.append({"kind": "table", "columns": cols, "rows": rows[:200]})
+            # Always attach the full table — no hidden truncation.
+            attachments.append({"kind": "table", "columns": cols, "rows": rows})
 
-            # If 1 cat + 1 numeric and <= 50 rows → bar chart
-            if (len(categorical_cols) == 1 and len(numeric_cols) >= 1
-                    and len(rows) <= 50):
+            # Charts: use every row. The frontend decides whether to
+            # downsample for rendering performance, not us.
+            if len(categorical_cols) == 1 and len(numeric_cols) >= 1:
                 attachments.append({
                     "kind": "bar_chart",
                     "x": categorical_cols[0],
-                    "y": numeric_cols[:3],
-                    "data": rows[:50],
+                    "y": numeric_cols,
+                    "data": rows,
                 })
-            # If 1 datetime + 1 numeric → line chart
             elif (any(_looks_datetime(rows[0].get(c)) for c in cols)
                   and len(numeric_cols) >= 1):
                 date_col = next(c for c in cols if _looks_datetime(rows[0].get(c)))
                 attachments.append({
                     "kind": "line_chart",
                     "x": date_col,
-                    "y": numeric_cols[:3],
-                    "data": rows[:500],
+                    "y": numeric_cols,
+                    "data": rows,
                 })
 
         return {"attachments": attachments}

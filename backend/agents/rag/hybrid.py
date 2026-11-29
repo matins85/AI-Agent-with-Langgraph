@@ -65,15 +65,18 @@ def _user_has_datasources(
 # ---------------------------------------------------------------- workers
 def _retrieve_docs(question: str, user_id: Optional[int]) -> List[Dict[str, Any]]:
     try:
-        # limit=4 (down from 6): the top 4 chunks almost always contain
-        # the answer, and feeding 6 chunks into the response LLM adds
-        # ~2000 extra tokens of context per call — which directly slows
-        # first-token latency on Ollama. If you find answers getting
-        # less thorough, bump back up.
+        # Full-document retrieval: identify the documents relevant to
+        # the query (by best-matching chunk), then return EVERY chunk
+        # of each relevant document in reading order. The LLM sees the
+        # complete material, not a sample. The real ceiling is the
+        # model's context window (OLLAMA_MAX_CTX).
         hits = vector_retrieve(
-            question, user_id=user_id, limit=4, min_similarity=SIMILARITY_FLOOR
+            question, user_id=user_id,
+            limit=10000, min_similarity=0.0,
+            exhaustive=True,
         )
-        print(f"[hybrid] vector_retrieve: {len(hits)} hits for {question[:60]!r}", flush=True)
+        print(f"[hybrid] vector_retrieve (full-doc): {len(hits)} chunks "
+              f"for {question[:60]!r}", flush=True)
         return hits
     except Exception as e:
         print(f"[hybrid ERR] vector_retrieve failed: {e}", flush=True)
@@ -94,7 +97,6 @@ def _plan_sql(
                 hint_tables=[t.get("name") for t in relevant_tables if t.get("name")],
             )
         except TypeError:
-            # Older signature without hint_tables
             return generate_sql(question, datasource_ids=datasource_ids, mode="read")
     except Exception as e:
         print(f"[hybrid ERR] generate_sql failed: {e}", flush=True)

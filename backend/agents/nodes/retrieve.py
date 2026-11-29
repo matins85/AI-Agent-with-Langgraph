@@ -20,10 +20,15 @@ def retrieve(state: Dict[str, Any]) -> Dict[str, Any]:
             if ctx["kind"] == "sql_plan":
                 for item in ctx["items"]:
                     if item.get("success") and item.get("operation") == "select":
+                        # High safety ceiling. The LLM that wrote the SQL
+                        # decides whether to use LIMIT based on the user's
+                        # question; we only cap at a level that protects
+                        # against runaway memory, not at one that artificially
+                        # chops legitimate list results.
                         result = execute_sql(
                             item["datasource_id"],
                             item["sql"],
-                            limit=200,
+                            limit=10000,
                         )
                         emit_tool_call(s, "sql_execute",
                                        {"datasource": item.get("datasource_name"),
