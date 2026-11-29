@@ -3,7 +3,7 @@
  * "thinking panel" of agent steps, and any pending approval requests.
  */
 import { create } from 'zustand'
-import type { AgentEvent, AgentStep, Message, Source, StepStatus } from '@/types'
+import type { AgentEvent, AgentStep, Message, ModelUsed, Source, StepStatus } from '@/types'
 import type { ApprovalEvent } from '@/components/approval/ApprovalCard'
 
 export interface StreamingMessage {
@@ -13,6 +13,7 @@ export interface StreamingMessage {
   steps: AgentStep[]
   attachments: any[]
   sources: Source[]
+  modelsUsed: ModelUsed[]
   pendingApprovals: ApprovalEvent[]
   scores?: Record<string, number>
   isStreaming: boolean
@@ -56,6 +57,7 @@ const EMPTY_STREAMING: StreamingMessage = {
   steps: [],
   attachments: [],
   sources: [],
+  modelsUsed: [],
   pendingApprovals: [],
   isStreaming: true,
 }
@@ -81,6 +83,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       steps: [],
       attachments: [],
       sources: [],
+      modelsUsed: [],
       pendingApprovals: [],
     } })
   },
@@ -177,6 +180,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
         sm.sources = ((event as any).items ?? []) as Source[]
         break
 
+      case 'models_used':
+        sm.modelsUsed = ((event as any).items ?? []) as ModelUsed[]
+        break
+
       case 'approval_required':
         sm.pendingApprovals = [...sm.pendingApprovals, event as ApprovalEvent]
         break
@@ -213,6 +220,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       steps: sm.steps,
       attachments: sm.attachments,
       sources: sm.sources,
+      models_used: sm.modelsUsed,
       scores: sm.scores,
       created_at: new Date().toISOString(),
     }

@@ -19,7 +19,7 @@ import { AnalyticsRenderer } from '@/components/analytics/AnalyticsRenderer'
 import { ApprovalCard, type ApprovalEvent } from '@/components/approval/ApprovalCard'
 import { CodeBlock } from './CodeBlock'
 import { SourcesPanel } from './SourcesPanel'
-import type { Message, Source } from '@/types'
+import type { Message, ModelUsed, Source } from '@/types'
 
 const MARKDOWN_COMPONENTS = {
   code: CodeBlock as any,
@@ -31,16 +31,18 @@ interface Props {
   streamingSteps?: Message['steps']
   streamingAttachments?: any[]
   streamingSources?: Source[]
+  streamingModelsUsed?: ModelUsed[]
   streamingApprovals?: ApprovalEvent[]
 }
 
 function MessageBubbleImpl({
-  message, streaming, streamingSteps, streamingAttachments, streamingSources, streamingApprovals,
+  message, streaming, streamingSteps, streamingAttachments, streamingSources, streamingModelsUsed, streamingApprovals,
 }: Props) {
   const isUser = message.role === 'user'
   const steps = streaming ? streamingSteps : message.steps
   const attachments = streaming ? streamingAttachments : message.attachments
   const sources = streaming ? (streamingSources ?? []) : (message.sources ?? [])
+  const modelsUsed = streaming ? (streamingModelsUsed ?? []) : (message.models_used ?? [])
   const approvals = streaming ? (streamingApprovals ?? []) : []
 
   if (isUser) {
@@ -151,6 +153,18 @@ function MessageBubbleImpl({
           itself when the list is empty, so it's safe for chitchat too. */}
       {sources.length > 0 && <SourcesPanel sources={sources} />}
 
+      {/* Models used — small footer showing which LLMs ran. */}
+      {modelsUsed.length > 0 && (
+        <div className="models-used">
+          <span className="models-used-label">Answered by:</span>
+          {modelsUsed.map((m) => (
+            <Tooltip key={m.role} title={`${m.role} · ${m.provider}`}>
+              <span className="models-used-chip">{m.model_id}</span>
+            </Tooltip>
+          ))}
+        </div>
+      )}
+
       {/* Feedback row — copy + thumbs */}
       {!streaming && message.content && (
         <div className="message-actions" style={{ display: 'flex', gap: 2, marginTop: 10 }}>
@@ -205,6 +219,7 @@ export const MessageBubble = memo(MessageBubbleImpl, (prev, next) => {
   if ((prev.streamingSteps?.length ?? 0) !== (next.streamingSteps?.length ?? 0)) return false
   if ((prev.streamingAttachments?.length ?? 0) !== (next.streamingAttachments?.length ?? 0)) return false
   if ((prev.streamingSources?.length ?? 0) !== (next.streamingSources?.length ?? 0)) return false
+  if ((prev.streamingModelsUsed?.length ?? 0) !== (next.streamingModelsUsed?.length ?? 0)) return false
   if ((prev.streamingApprovals?.length ?? 0) !== (next.streamingApprovals?.length ?? 0)) return false
   // Catch step-status transitions (running → complete) without a length change.
   const prevStepKey = prev.streamingSteps?.map(s => s.status).join('|') ?? ''

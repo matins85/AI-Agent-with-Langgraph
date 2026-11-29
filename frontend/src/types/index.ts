@@ -105,6 +105,13 @@ export interface DatabaseSource {
 
 export type Source = DocumentSource | DatabaseSource
 
+export interface ModelUsed {
+  role: string
+  name: string
+  model_id: string
+  provider: string
+}
+
 export interface Message {
   id: string
   conversation: string
@@ -115,6 +122,7 @@ export interface Message {
   scores?: Record<string, number>
   attachments?: any[]
   sources?: Source[]
+  models_used?: ModelUsed[]
   rating?: number | null
   steps?: AgentStep[]
   created_at: string

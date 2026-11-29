@@ -355,3 +355,18 @@ code, pre, .mono { font-family: var(--font-mono); font-size: 13px; }
 }
 .source-sql-wrap:hover .source-sql-copy,
 .source-sql-copy:focus-visible { opacity: 1; }
+
+/* Models-used footer */
+.models-used {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  margin-top: 10px; padding-top: 10px;
+  border-top: 1px dashed var(--border-hair);
+  font-size: 11px; color: var(--text-tertiary);
+}
+.models-used-label { color: var(--text-tertiary); }
+.models-used-chip {
+  padding: 2px 8px; border-radius: 999px;
+  background: var(--bg-muted); color: var(--text-secondary);
+  border: 1px solid var(--border-hair);
+  font-family: var(--font-mono); font-size: 11px;
+}

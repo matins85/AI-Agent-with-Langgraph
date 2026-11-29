@@ -59,8 +59,8 @@ logger = logging.getLogger(__name__)
 SYSTEM_PROMPT = """You are a helpful data agent. Answer grounded in the provided context.
 
 Formatting:
-- Reply in Markdown. The UI renders it with headings, bold, bullet lists,
-  numbered lists, tables, code blocks, and inline code.
+- Reply in Markdown. The UI renders headings, bold, lists, tables,
+  code blocks, and inline code.
 - Match format to the question. A one-line answer stays one line — no
   headings, no bullets, no preamble. Reach for structure only when the
   content has structure.
@@ -77,18 +77,19 @@ Formatting:
 - Bold is for emphasis within a sentence, not for whole lines; italic is
   rare. Never bold entire paragraphs or every item in a list.
 
-Content:
+Grounding rules (non-negotiable):
 - Cite specific numbers, names, and quotes from the provided context
   when they support the answer. Do not invent numbers.
-- When the context contains document chunks (sections prefixed with
-  "[Doc: title ...]"), ground your answer in them and mention the
-  document the information came from.
-- When the context contains SQL results, read them literally — use the
-  exact figures, don't estimate.
 - If the context is empty or doesn't cover the question, say so plainly
   and stop. Do not guess.
 - Don't narrate the process ("Let me check...", "Based on the
   context..."). Answer the question.
+
+When the context tells you the user needs to pick something (the
+retrieve step surfaced a list of candidates for a mutation they asked
+about): present the candidates clearly (numbered list or small table
+with the identifying fields) and ask which one they want, naming the
+specific action the user asked about.
 """
 
 
@@ -115,10 +116,16 @@ class AgentState(TypedDict, total=False):
     retrieved_context: List[Dict[str, Any]]
     executed_queries: List[Dict[str, Any]]
     sources: List[Dict[str, Any]]
+    models_used: List[Dict[str, Any]]
 
     mutation_plan: Dict[str, Any]
     approval_id: str
     needs_approval: bool
+    needs_clarification: bool
+    clarification_reason: str
+    clarification_candidates: List[Dict[str, Any]]
+    clarification_target_type: str
+    clarification_action: str
     mutation_result: Dict[str, Any]
 
     response: str
@@ -132,21 +139,32 @@ class AgentState(TypedDict, total=False):
 # Routing for preamble — all terminal edges go to END
 # ==============================================================================
 def _route_preamble_from_router(state: AgentState) -> str:
-    """fast_router → retrieve / mutation_planner / END."""
+    """fast_router → retrieve / END.
+
+    Mutations ALSO go through retrieve now — the mutation planner needs
+    context (the user's documents list, or the candidate rows in SQL)
+    to handle vague requests like "delete a document" by showing the
+    candidates instead of guessing at an id.
+    """
     intent = state.get("intent", "read")
     if state.get("reformulation_confidence", 1.0) < 0.6:
         return "END"
     return {
         "read": "retrieve",
         "analytics": "retrieve",
-        "mutation": "mutation_planner",
+        "mutation": "retrieve",
         "chitchat": "END",
         "clarify": "END",
     }.get(intent, "retrieve")
 
 
 def _route_preamble_after_retrieve(state: AgentState) -> str:
-    return "analytics_execute" if state.get("intent") == "analytics" else "END"
+    intent = state.get("intent", "read")
+    if intent == "analytics":
+        return "analytics_execute"
+    if intent == "mutation":
+        return "mutation_planner"
+    return "END"
 
 
 # ==============================================================================
@@ -173,12 +191,16 @@ def build_graph():
     g.add_conditional_edges(
         "fast_router",
         _route_preamble_from_router,
-        {"retrieve": "retrieve", "mutation_planner": "mutation_planner", "END": END},
+        {"retrieve": "retrieve", "END": END},
     )
     g.add_conditional_edges(
         "retrieve",
         _route_preamble_after_retrieve,
-        {"analytics_execute": "analytics_execute", "END": END},
+        {
+            "analytics_execute": "analytics_execute",
+            "mutation_planner": "mutation_planner",
+            "END": END,
+        },
     )
     g.add_edge("analytics_execute", END)
     g.add_edge("mutation_planner", END)
@@ -247,6 +269,61 @@ def _persist_step(message_id: str, node_name: str, status: str,
         pass
 
 
+def _build_models_used(state: AgentState) -> List[Dict[str, Any]]:
+    """Which LLMs actually ran for this turn, based on chosen_llms and
+    which code paths fired. We include only roles that could have run
+    given the intent, so the user sees "Reasoning + Embedding" for a
+    normal RAG read — not the whole stack."""
+    from llm_models.models import LLMRole
+    chosen = state.get("chosen_llms") or {}
+    intent = state.get("intent", "read")
+    used_roles = set()
+
+    # Response generator always runs for non-canned intents
+    if intent not in ("chitchat", "clarify"):
+        used_roles.add(LLMRole.REASONING)
+    # Retrieve ran: embedding + maybe SQL
+    if state.get("retrieved_context"):
+        used_roles.add(LLMRole.EMBEDDING)
+        for ctx in state["retrieved_context"]:
+            if ctx.get("kind") == "sql_plan" and (ctx.get("items") or []):
+                used_roles.add(LLMRole.SQL)
+    # Fast router only used the LLM when keyword routing wasn't confident
+    if state.get("reformulation_confidence", 1.0) < 0.95 and intent != "chitchat":
+        # Keyword router returns 0.9-1.0 for its decisions; lower = LLM was used
+        if LLMRole.ROUTING in chosen:
+            used_roles.add(LLMRole.ROUTING)
+    # Mutation classifier always runs ROUTING when the planner fired
+    if state.get("needs_approval") or state.get("needs_clarification"):
+        used_roles.add(LLMRole.ROUTING)
+    # Scores present → validator ran
+    if state.get("scores"):
+        used_roles.add(LLMRole.VALIDATION)
+
+    out = []
+    for role in used_roles:
+        info = chosen.get(role)
+        if info:
+            out.append({
+                "role": role,
+                "name": info.get("name"),
+                "model_id": info.get("model_id"),
+                "provider": info.get("provider"),
+            })
+    # For embedding, chosen_llms doesn't include it (model_selector doesn't
+    # pick embedding) — fetch directly so it shows in the UI.
+    if LLMRole.EMBEDDING in used_roles and LLMRole.EMBEDDING not in {m["role"] for m in out}:
+        try:
+            from llm_models.models import LLMModel
+            emb = LLMModel.objects.filter(role=LLMRole.EMBEDDING, is_active=True).order_by("priority").first()
+            if emb:
+                out.append({"role": LLMRole.EMBEDDING, "name": emb.name,
+                            "model_id": emb.model_id, "provider": emb.provider})
+        except Exception:
+            pass
+    return out
+
+
 def _build_sources(state: AgentState) -> List[Dict[str, Any]]:
     """Distill the retrieved_context + executed_queries into a tidy
     citation list that the UI can render under the response.
@@ -302,6 +379,50 @@ def _render_context(state: AgentState) -> str:
     import json
     parts = []
 
+    # Clarification banner — the mutation planner needs the user to pick,
+    # supply a value, or clarify intent. The system prompt's final rule
+    # says to present candidates as a numbered list and ask the user.
+    if state.get("needs_clarification"):
+        raw = state.get("raw_message", "")
+        reason = state.get("clarification_reason") or "I need more detail."
+        action = state.get("clarification_action") or ""
+        target_type = state.get("clarification_target_type") or ""
+        cands = state.get("clarification_candidates") or []
+
+        header = (f"[USER ACTION NEEDED — request: {raw!r}. "
+                  f"Reason: {reason}")
+        if action and target_type:
+            header += f" (action={action}, target_type={target_type})"
+        header += "]"
+        parts.append(header)
+
+        if cands:
+            # Hand the LLM the candidate list so it can turn it into a
+            # user-facing numbered list. Keep it compact — one line per
+            # candidate with identifying fields only.
+            lines = [f"CANDIDATES ({len(cands)}, newest first):"]
+            for i, c in enumerate(cands, start=1):
+                # Pull the best human-readable label
+                label = (c.get("title") or c.get("name")
+                         or c.get("id") or str(c))
+                extras = []
+                if c.get("type"):     extras.append(c["type"])
+                if c.get("status"):   extras.append(c["status"])
+                if c.get("messages") is not None: extras.append(f"{c['messages']} msgs")
+                if c.get("chunks")   is not None: extras.append(f"{c['chunks']} chunks")
+                extra = f"  ({', '.join(extras)})" if extras else ""
+                lines.append(f"  {i}. {label}{extra}")
+            parts.append("\n".join(lines))
+        parts.append(
+            "[Instructions: present the CANDIDATES above as a numbered "
+            "markdown list (just the label — keep the parenthetical info "
+            "that helps the user identify each one), then ask the user "
+            "which one(s) they want to " + (action or "act on") + ". "
+            "If there are no candidates, explain what's missing and ask "
+            "them to rephrase. Do NOT invent items. Do NOT run the change "
+            "yourself — the user must confirm first.]"
+        )
+
     for ctx in state.get("retrieved_context") or []:
         if ctx["kind"] == "documents":
             for item in ctx["items"][:4]:
@@ -323,6 +444,23 @@ def _render_context(state: AgentState) -> str:
             parts.append(
                 f"[Query returned {result.get('rowcount')} rows]\n"
                 f"{json.dumps(preview, indent=2, default=str)}"
+            )
+
+    # Mutation result (after approval was granted and execute_mutation ran).
+    # Present it so the LLM can write a short "done — N rows changed" confirmation.
+    mut = state.get("mutation_result")
+    if mut:
+        if mut.get("success"):
+            parts.append(
+                f"[MUTATION EXECUTED — operation={mut.get('operation')} "
+                f"rowcount={mut.get('rowcount')} — tell the user clearly "
+                f"that the change was applied and summarise what changed.]"
+            )
+        else:
+            parts.append(
+                f"[MUTATION FAILED — error={mut.get('error')} — tell the "
+                f"user the change was NOT applied and explain why in "
+                f"plain terms.]"
             )
 
     return "\n\n".join(parts) if parts else "(no retrieved context)"
@@ -437,6 +575,13 @@ def run_agent_stream(user, conversation_id: Optional[str], message: str) -> Iter
             "items": sources,
             "timestamp": time.time(),
         }
+        models_used = _build_models_used(state)
+        state["models_used"] = models_used
+        yield {
+            "type": "models_used",
+            "items": models_used,
+            "timestamp": time.time(),
+        }
 
         started = timezone.now()
         yield _step("response_generator", "running", "Writing answer")
@@ -476,9 +621,14 @@ def run_agent_stream(user, conversation_id: Optional[str], message: str) -> Iter
             if llm is not None:
                 context_blob = _render_context(state)
                 prompt = f"{SYSTEM_PROMPT}\n\nContext:\n{context_blob}\n\nQ: {question}\n\nA:"
+                print(f"[graph] calling llm.stream — prompt_len={len(prompt)} chars", flush=True)
                 try:
                     # Stream tokens the moment they arrive from the LLM
+                    _first_token = True
                     for chunk in llm.stream(prompt):
+                        if _first_token:
+                            print("[graph] first token received", flush=True)
+                            _first_token = False
                         tok = chunk.content if hasattr(chunk, "content") else str(chunk)
                         if tok:
                             full += tok
@@ -513,11 +663,14 @@ def run_agent_stream(user, conversation_id: Optional[str], message: str) -> Iter
         try:
             assistant_msg.content = full
             assistant_msg.sources = state.get("sources") or []
+            assistant_msg.models_used = state.get("models_used") or []
             if state.get("attachments"):
                 assistant_msg.attachments = state["attachments"]
             if state.get("scores"):
                 assistant_msg.scores = state["scores"]
-            assistant_msg.save(update_fields=["content", "sources", "attachments", "scores"])
+            assistant_msg.save(update_fields=[
+                "content", "sources", "models_used", "attachments", "scores",
+            ])
         except Exception:
             # Persistence failure shouldn't poison the live stream — the
             # user still gets the response in-chat.

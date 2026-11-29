@@ -77,6 +77,7 @@ export function MessageList() {
               streamingSteps={streamingMessage.steps}
               streamingAttachments={streamingMessage.attachments}
               streamingSources={streamingMessage.sources}
+              streamingModelsUsed={streamingMessage.modelsUsed}
               streamingApprovals={streamingMessage.pendingApprovals}
             />
           </div>

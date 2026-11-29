@@ -1,14 +1,55 @@
 """SQLAlchemy-based connector for Postgres, MySQL, SQLite, MSSQL."""
 from __future__ import annotations
+import warnings
 from typing import Any, Dict, List, Optional
 from urllib.parse import quote_plus
 
 from sqlalchemy import create_engine, text, inspect
 from sqlalchemy.engine import Engine
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import SAWarning, SQLAlchemyError
 
 from datasources.models import DataSource, DataSourceType
 from .base import BaseConnector
+
+
+# ---------------------------------------------------------------------
+# Teach SQLAlchemy about the pgvector `vector` type.
+#
+# When a Postgres datasource has a column of type `vector` (either our
+# own documents_documentchunk.embedding, or something the user built in
+# their own DB with pgvector), SQLAlchemy's inspector logs:
+#     SAWarning: Did not recognize type 'vector' of column 'embedding'
+# every time the schema sync runs — one line per column, per table, per
+# sync. That's a lot of noise.
+#
+# Fix: register pgvector's `Vector` under the Postgres dialect's
+# ischema_names map so get_columns() knows how to resolve it. Done once
+# at import time and it covers every engine we build thereafter.
+# ---------------------------------------------------------------------
+try:
+    from pgvector.sqlalchemy import Vector
+    from sqlalchemy.dialects.postgresql.base import PGDialect, ischema_names as _pg_ischema
+    _pg_ischema.setdefault("vector", Vector)
+    # Some psycopg2/psycopg3 dialect variants have their own ischema_names
+    try:
+        from sqlalchemy.dialects.postgresql import psycopg2 as _pg_psycopg2
+        _pg_psycopg2.dialect.ischema_names.setdefault("vector", Vector)
+    except Exception:
+        pass
+    try:
+        from sqlalchemy.dialects.postgresql import psycopg as _pg_psycopg3
+        _pg_psycopg3.dialect.ischema_names.setdefault("vector", Vector)
+    except Exception:
+        pass
+except Exception:
+    # pgvector not installed for some reason — silence the specific
+    # warning so logs stay clean. We lose column-type fidelity on vector
+    # columns but introspection still works.
+    warnings.filterwarnings(
+        "ignore",
+        message=r"Did not recognize type 'vector'",
+        category=SAWarning,
+    )
 
 
 class SQLConnector(BaseConnector):

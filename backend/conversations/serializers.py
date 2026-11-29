@@ -17,7 +17,8 @@ class MessageSerializer(serializers.ModelSerializer):
         model = Message
         fields = ["id", "conversation", "role", "content",
                   "original_query", "reformulated_query",
-                  "scores", "attachments", "sources", "rating", "correction",
+                  "scores", "attachments", "sources", "models_used",
+                  "rating", "correction",
                   "steps", "created_at"]
         read_only_fields = ["id", "created_at"]
 

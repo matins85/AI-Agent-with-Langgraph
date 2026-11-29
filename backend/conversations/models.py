@@ -125,6 +125,16 @@ class Message(models.Model):
                   "were retrieved and/or SQL queries that were executed.",
     )
 
+    # Which LLM models actually ran to produce this answer. List of dicts:
+    #   [{"role": "reasoning", "name": "Ollama Reasoning",
+    #     "model_id": "qwen2.5:7b-instruct", "provider": "ollama"}]
+    # Shown in the UI as a small footer so the user knows what processed
+    # their request.
+    models_used = models.JSONField(
+        default=list, blank=True,
+        help_text="LLM models that were invoked while producing this reply.",
+    )
+
     # User feedback
     rating = models.SmallIntegerField(
         null=True, blank=True,

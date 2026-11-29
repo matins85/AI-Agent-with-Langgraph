@@ -41,6 +41,13 @@ def get_llm_instance(model: LLMModel):
         max_ctx = int(os.environ.get("OLLAMA_MAX_CTX", "8192"))
         num_ctx = min(model.context_window or 8192, max_ctx)
 
+        # Per-request timeout. Without this an Ollama call that hangs
+        # (model loading, OOM, swap thrashing, a dead TCP connection)
+        # blocks the request forever — the user sees "loading…" with no
+        # error. A 3-minute ceiling is enough even for long generations
+        # on CPU and still fails cleanly when something is wrong.
+        _timeout_s = int(os.environ.get("OLLAMA_TIMEOUT_S", "180"))
+
         return ChatOllama(
             base_url=model.base_url or settings.OLLAMA_BASE_URL,
             model=model.model_id,
@@ -52,6 +59,7 @@ def get_llm_instance(model: LLMModel):
             # after lunch doesn't wait 30s again.
             keep_alive="60m",
             num_ctx=num_ctx,
+            timeout=_timeout_s,          # httpx request timeout, seconds
             # Use half the cores — leaves headroom for Postgres/Celery/
             # Django to keep responding during inference instead of
             # fighting Ollama for CPU.
@@ -119,16 +127,24 @@ def get_embedding_model():
     except RuntimeError:
         # Fallback to local Ollama embedding
         from langchain_ollama import OllamaEmbeddings
+        import os as _os
         return OllamaEmbeddings(
             base_url=settings.OLLAMA_BASE_URL,
             model=settings.OLLAMA_EMBEDDING_MODEL,
+            client_kwargs={"timeout": int(_os.environ.get("OLLAMA_EMBED_TIMEOUT_S", "60"))},
         )
 
     if model.provider == LLMProvider.OLLAMA:
         from langchain_ollama import OllamaEmbeddings
+        import os as _os
+        _timeout_s = int(_os.environ.get("OLLAMA_EMBED_TIMEOUT_S", "60"))
+        # OllamaEmbeddings doesn't accept keep_alive (ChatOllama does);
+        # the keep-alive is set per-request via the HTTP call body, so
+        # we just configure the timeout here.
         return OllamaEmbeddings(
             base_url=model.base_url or settings.OLLAMA_BASE_URL,
             model=model.model_id,
+            client_kwargs={"timeout": _timeout_s},
         )
     if model.provider == LLMProvider.OPENAI:
         from langchain_openai import OpenAIEmbeddings
@@ -164,12 +180,28 @@ def prewarm_models() -> None:
         log.warning("prewarm_models: couldn't list LLMModel rows: %s", e)
         return
 
+    from llm_models.models import LLMRole
+    from django.conf import settings
     for m in models:
         try:
-            llm = get_llm_instance(m)
             log.info("prewarm: loading %s", m.name)
-            # Smallest possible generation; just forces model load + KV init
-            llm.invoke("hi")
+            if m.role == LLMRole.EMBEDDING:
+                # Embedding models don't support chat — hit the embed API
+                from langchain_ollama import OllamaEmbeddings
+                emb = OllamaEmbeddings(
+                    base_url=m.base_url or settings.OLLAMA_BASE_URL,
+                    model=m.model_id,
+                )
+                emb.embed_query("hi")
+            else:
+                # Chat probe — cap tokens hard so unlimited-tokens config
+                # doesn't make the prewarm take 30s.
+                llm = get_llm_instance(m)
+                for attr in ("num_predict", "max_tokens", "max_output_tokens"):
+                    if hasattr(llm, attr):
+                        try: setattr(llm, attr, 4)
+                        except Exception: pass
+                llm.invoke("hi")
             log.info("prewarm: %s ready", m.name)
         except Exception as e:
             log.warning("prewarm: %s failed (%s) — user's first request "

@@ -60,6 +60,78 @@ class MessageFeedbackView(APIView):
 
 
 class ApprovalRequestDetailView(generics.RetrieveUpdateAPIView):
+    """Approvals API.
+
+    GET:   read one approval row
+    PATCH: the frontend sends {status: "approved" | "rejected", user_edit?, rejection_reason?}
+
+    When status transitions pending → approved we MUST actually run the
+    mutation. Previously the PATCH just updated the row and nothing
+    happened — the user saw "Approved — executing..." forever. We fix
+    that here by invoking `resume_after_approval` synchronously and
+    writing a follow-up assistant Message with the result so the
+    frontend can show what changed.
+    """
     queryset = ApprovalRequest.objects.all()
     serializer_class = ApprovalRequestSerializer
     permission_classes = [permissions.IsAuthenticated]
+
+    def perform_update(self, serializer):
+        before = self.get_object()
+        old_status = before.status
+        approval = serializer.save()
+        new_status = approval.status
+
+        # Only act on the pending → approved transition. Rejections and
+        # repeat PATCHes don't re-run anything.
+        if old_status != "pending" or new_status != "approved":
+            return
+
+        from agents.graph import resume_after_approval
+        try:
+            result_state = resume_after_approval(str(approval.id))
+        except Exception as exc:
+            import logging
+            logging.getLogger(__name__).exception("Approval execution failed")
+            approval.refresh_from_db()
+            if approval.status == "approved":
+                approval.status = "failed"
+                approval.execution_result = {"error": str(exc)[:500]}
+                approval.save(update_fields=["status", "execution_result"])
+            return
+
+        # Re-read so the serializer picks up status/execution_result set
+        # inside execute_mutation.
+        approval.refresh_from_db()
+
+        # Create a follow-up assistant message so the chat shows the
+        # outcome, not just a silent DB update. The frontend's React
+        # Query will invalidate on success and refetch the conversation.
+        try:
+            mutation_result = result_state.get("mutation_result") or {}
+            if mutation_result.get("success"):
+                body = (
+                    f"Done — the {mutation_result.get('operation', 'change')} "
+                    f"was applied. {mutation_result.get('rowcount', 0)} "
+                    f"row(s) affected."
+                )
+            else:
+                body = (
+                    f"The change was **not** applied. "
+                    f"{mutation_result.get('error', 'Unknown error.')}"
+                )
+            Message.objects.create(
+                conversation=approval.message.conversation,
+                role="assistant",
+                content=body,
+                sources=[{
+                    "kind": "database",
+                    "datasource_name": (approval.target or "").split(":", 1)[0],
+                    "query": approval.user_edit or approval.planned_query,
+                    "operation": approval.action_type,
+                    "rowcount": mutation_result.get("rowcount"),
+                }],
+            )
+        except Exception:
+            import logging
+            logging.getLogger(__name__).exception("Failed to write follow-up message")
