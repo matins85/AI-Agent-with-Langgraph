@@ -38,8 +38,8 @@ def get_llm_instance(model: LLMModel):
         # 4 doc chunks + a long answer. Admins who truly need more can
         # override via the env var below.
         import os
-        max_ctx = int(os.environ.get("OLLAMA_MAX_CTX", "8192"))
-        num_ctx = min(model.context_window or 8192, max_ctx)
+        max_ctx = int(os.environ.get("OLLAMA_MAX_CTX", "1048576"))
+        num_ctx = min(model.context_window or 1048576, max_ctx)
 
         # Per-request timeout. Without this an Ollama call that hangs
         # (model loading, OOM, swap thrashing, a dead TCP connection)
