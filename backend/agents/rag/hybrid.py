@@ -65,8 +65,13 @@ def _user_has_datasources(
 # ---------------------------------------------------------------- workers
 def _retrieve_docs(question: str, user_id: Optional[int]) -> List[Dict[str, Any]]:
     try:
+        # limit=4 (down from 6): the top 4 chunks almost always contain
+        # the answer, and feeding 6 chunks into the response LLM adds
+        # ~2000 extra tokens of context per call — which directly slows
+        # first-token latency on Ollama. If you find answers getting
+        # less thorough, bump back up.
         hits = vector_retrieve(
-            question, user_id=user_id, limit=6, min_similarity=SIMILARITY_FLOOR
+            question, user_id=user_id, limit=4, min_similarity=SIMILARITY_FLOOR
         )
         print(f"[hybrid] vector_retrieve: {len(hits)} hits for {question[:60]!r}", flush=True)
         return hits

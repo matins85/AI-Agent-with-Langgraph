@@ -114,6 +114,7 @@ class AgentState(TypedDict, total=False):
     rag_strategy: str
     retrieved_context: List[Dict[str, Any]]
     executed_queries: List[Dict[str, Any]]
+    sources: List[Dict[str, Any]]
 
     mutation_plan: Dict[str, Any]
     approval_id: str
@@ -246,6 +247,57 @@ def _persist_step(message_id: str, node_name: str, status: str,
         pass
 
 
+def _build_sources(state: AgentState) -> List[Dict[str, Any]]:
+    """Distill the retrieved_context + executed_queries into a tidy
+    citation list that the UI can render under the response.
+
+    Each entry has a `kind` so the frontend can branch rendering:
+      - "document": a RAG chunk — title, page, excerpt, similarity
+      - "database": an executed SQL query — datasource, SQL, rowcount
+
+    We deliberately keep excerpts short (~280 chars) so the citation
+    panel stays readable and the payload stays small.
+    """
+    sources: List[Dict[str, Any]] = []
+
+    # ---- document chunks from vector retrieval ----
+    for ctx in state.get("retrieved_context") or []:
+        if ctx.get("kind") != "documents":
+            continue
+        for item in ctx.get("items") or []:
+            excerpt = (item.get("content") or "").strip().replace("\n", " ")
+            if len(excerpt) > 280:
+                excerpt = excerpt[:277].rstrip() + "…"
+            sources.append({
+                "kind": "document",
+                "document_id": item.get("document_id"),
+                "chunk_id": item.get("chunk_id"),
+                "title": item.get("document_title") or "Untitled document",
+                "page_number": item.get("page_number"),
+                "chunk_index": item.get("chunk_index"),
+                "section": item.get("section"),
+                "similarity": round(float(item.get("similarity") or 0), 3),
+                "excerpt": excerpt,
+            })
+
+    # ---- SQL queries that actually ran ----
+    for e in state.get("executed_queries") or []:
+        plan = e.get("plan") or {}
+        result = e.get("result") or {}
+        sources.append({
+            "kind": "database",
+            "datasource_id": plan.get("datasource_id"),
+            "datasource_name": plan.get("datasource_name") or "database",
+            "query": plan.get("sql"),
+            "operation": plan.get("operation"),
+            "tables": plan.get("tables_used") or [],
+            "rowcount": result.get("rowcount"),
+            "truncated": result.get("truncated", False),
+        })
+
+    return sources
+
+
 def _render_context(state: AgentState) -> str:
     import json
     parts = []
@@ -374,6 +426,18 @@ def run_agent_stream(user, conversation_id: Optional[str], message: str) -> Iter
         print(f"[graph] phase2 intent={intent} contexts={len(_ctxs)} doc_chunks={_doc_count}",
               flush=True)
 
+        # Emit the citation payload BEFORE the first token so the UI can
+        # render the Sources panel next to / under the response as it
+        # streams in. Empty list is fine — the UI hides the panel in that
+        # case (e.g. for chitchat / clarify, or when nothing was retrieved).
+        sources = _build_sources(state)
+        state["sources"] = sources
+        yield {
+            "type": "sources",
+            "items": sources,
+            "timestamp": time.time(),
+        }
+
         started = timezone.now()
         yield _step("response_generator", "running", "Writing answer")
 
@@ -442,6 +506,22 @@ def run_agent_stream(user, conversation_id: Optional[str], message: str) -> Iter
         yield _step("response_generator", "complete", "Writing answer")
         _persist_step(state["message_id"], "response_generator", StepStatus.COMPLETE,
                       "Writing answer", started, duration_ms)
+
+        # Persist the final content + sources onto the assistant Message
+        # row. Without this, reloading the conversation later would show
+        # an empty assistant turn with no citations.
+        try:
+            assistant_msg.content = full
+            assistant_msg.sources = state.get("sources") or []
+            if state.get("attachments"):
+                assistant_msg.attachments = state["attachments"]
+            if state.get("scores"):
+                assistant_msg.scores = state["scores"]
+            assistant_msg.save(update_fields=["content", "sources", "attachments", "scores"])
+        except Exception:
+            # Persistence failure shouldn't poison the live stream — the
+            # user still gets the response in-chat.
+            logger.exception("Failed to persist assistant message")
 
         # --------------------------------------------------------------
         # Phase 3 — tail (validator conditional, guardrails, memory)

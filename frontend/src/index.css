@@ -1,59 +1,60 @@
 /* =========================================================================
-   Border-box design system — warm paper, hairline borders, forest accent
+   Design system — 60-30-10 discipline.
+       60% Canvas       → page + surface      (chat area, cards, inputs)
+       30% Supports     → text, borders, muted (furniture, hover states)
+       10% Accent       → one confident color  (brand, CTAs, active rail)
+   The accent (--accent) is used DELIBERATELY — primary buttons, the send
+   button, active-nav indicator, logo wordmark, source number badges,
+   confidence chips, status dots. If it feels decorative anywhere else,
+   remove it. Hierarchy comes from type weight and hairline borders.
    ========================================================================= */
 
 :root {
-  /* Surface */
-  --bg-page: #FAFAF7;
-  --bg-surface: #FFFFFF;
-  --bg-muted: #F2F0E9;
-  --bg-sunken: #EDEBE3;
+  /* ---------- 60% Canvas ---------- */
+  --bg-page:    #F7F7F5;   /* app background — slightly off-white */
+  --bg-surface: #FFFFFF;   /* chat bubbles, inputs, cards */
+  --bg-muted:   #F0EEE8;   /* hover/muted surfaces, chip bg */
+  --bg-sunken:  #E8E6E0;   /* pressed state, user bubble bg */
 
-  /* Borders */
-  --border-hair: #E5E3DC;
-  --border-strong: #CFCCC3;
+  /* ---------- 30% Supports ---------- */
+  --text-primary:   #0E0E0C;
+  --text-secondary: #5F5D58;
+  --text-tertiary:  #8F8D87;
+  --text-inverse:   #FAFAF8;
+  --border-hair:    #E8E6E0;
+  --border-strong:  #CFCCC7;
 
-  /* Text */
-  --text-primary: #1C1C1A;
-  --text-secondary: #6B6964;
-  --text-tertiary: #9A9892;
-  --text-inverse: #FAFAF7;
+  /* ---------- 10% Accent ---------- */
+  --accent:         #C04A2E;   /* warm terracotta */
+  --accent-hover:   #A83E24;
+  --accent-active:  #8F321C;
+  --accent-muted:   #FAEDE7;   /* tinted bg for active nav items */
+  --accent-text:    #7F321C;   /* accent text on light bg — WCAG safe */
 
-  /* Accent — forest green */
-  --accent: #2B5F3F;
-  --accent-hover: #234D33;
-  --accent-muted: #E8EFE9;
-  --accent-text: #1A3A26;
-
-  /* Semantic */
-  --danger: #B04547;
-  --danger-muted: #F7E8E8;
-  --warning: #C78A37;
+  /* ---------- Semantic (not part of the 10%) ---------- */
+  --danger:        #B04547;
+  --danger-muted:  #F7E8E8;
+  --warning:       #C78A37;
   --warning-muted: #FAF0DF;
-  --success: #2B5F3F;
+  --success:       #2B6B47;
   --success-muted: #E8EFE9;
 
-  /* Type */
+  /* ---------- Type ---------- */
   --font-serif: "Fraunces", "Iowan Old Style", Georgia, serif;
-  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", Consolas, monospace;
+  --font-sans:  "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono:  "JetBrains Mono", ui-monospace, "SF Mono", Consolas, monospace;
 
-  /* Scale */
-  --radius-sm: 4px;
-  --radius: 6px;
-  --radius-lg: 10px;
+  /* ---------- Scale ---------- */
+  --radius-sm: 6px;
+  --radius:    8px;
+  --radius-lg: 12px;
 
-  /* Timing */
   --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 
 * { box-sizing: border-box; }
 
-html, body, #root {
-  height: 100%;
-  margin: 0;
-  padding: 0;
-}
+html, body, #root { height: 100%; margin: 0; padding: 0; }
 
 body {
   font-family: var(--font-sans);
@@ -65,7 +66,7 @@ body {
   line-height: 1.5;
 }
 
-/* Typography scale */
+/* ===== Typography scale ===== */
 h1, h2, h3, h4 {
   font-family: var(--font-serif);
   font-weight: 500;
@@ -76,12 +77,12 @@ h1, h2, h3, h4 {
 h1 { font-size: 28px; line-height: 1.2; }
 h2 { font-size: 22px; line-height: 1.25; }
 h3 { font-size: 18px; line-height: 1.3; }
-h4 { font-size: 15px; line-height: 1.35; font-family: var(--font-sans); font-weight: 500; }
+h4 { font-size: 15px; line-height: 1.35; font-family: var(--font-sans); font-weight: 600; }
 
 code, pre, .mono { font-family: var(--font-mono); font-size: 13px; }
 
-/* Scrollbars */
-::-webkit-scrollbar { width: 10px; height: 10px; }
+/* ===== Scrollbars — hairline, barely there ===== */
+::-webkit-scrollbar       { width: 10px; height: 10px; }
 ::-webkit-scrollbar-track { background: transparent; }
 ::-webkit-scrollbar-thumb {
   background: var(--border-hair);
@@ -90,22 +91,80 @@ code, pre, .mono { font-family: var(--font-mono); font-size: 13px; }
 }
 ::-webkit-scrollbar-thumb:hover { background: var(--border-strong); }
 
-/* Reusable border-box helpers */
+/* ===== Reusable border-box helpers ===== */
 .box {
   background: var(--bg-surface);
   border: 1px solid var(--border-hair);
   border-radius: var(--radius);
 }
-.hairline-top { border-top: 1px solid var(--border-hair); }
+.hairline-top    { border-top:    1px solid var(--border-hair); }
 .hairline-bottom { border-bottom: 1px solid var(--border-hair); }
 
-/* Markdown body inside messages */
+/* ===== 10% accent application patterns =====
+   Use these classes for every piece that deserves the accent color.
+   Consistency = brand. Scattering = noise. */
+
+/* Brand wordmark in the sidebar / header */
+.brand-mark {
+  color: var(--accent);
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+/* Active-nav indicator — a thin accent rail on the left edge */
+.nav-active-rail {
+  position: relative;
+}
+.nav-active-rail::before {
+  content: '';
+  position: absolute;
+  left: -8px;
+  top: 6px;
+  bottom: 6px;
+  width: 3px;
+  border-radius: 2px;
+  background: var(--accent);
+}
+
+/* Pill — like OpenClaw's "Ready to chat" badge. Hairline border, pill shape. */
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border: 1px solid var(--border-hair);
+  border-radius: 999px;
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.4;
+}
+.pill-accent {
+  background: var(--accent-muted);
+  border-color: transparent;
+  color: var(--accent-text);
+}
+
+/* Status dot (10% — brand green/red for connection state) */
+.dot {
+  width: 6px; height: 6px;
+  border-radius: 50%;
+  background: var(--text-tertiary);
+  display: inline-block;
+}
+.dot-ok     { background: var(--success); }
+.dot-err    { background: var(--danger); }
+.dot-accent { background: var(--accent); }
+
+/* ===== Markdown body inside messages ===== */
 .md-body { font-size: 15px; line-height: 1.6; }
 .md-body > *:first-child { margin-top: 0; }
-.md-body > *:last-child { margin-bottom: 0; }
+.md-body > *:last-child  { margin-bottom: 0; }
 .md-body p { margin: 0.6em 0; }
-.md-body ul, .md-body ol { margin: 0.6em 0; padding-left: 1.3em; }
+.md-body ul, .md-body ol { margin: 0.6em 0; padding-left: 1.4em; }
 .md-body li { margin: 0.2em 0; }
+.md-body li + li { margin-top: 0.25em; }
+.md-body li > p { margin: 0.25em 0; }
 .md-body code {
   background: var(--bg-muted);
   padding: 1px 5px;
@@ -121,87 +180,27 @@ code, pre, .mono { font-family: var(--font-mono); font-size: 13px; }
   margin: 0.8em 0;
 }
 .md-body pre code { background: transparent; padding: 0; }
-.md-body table {
-  border-collapse: collapse;
-  margin: 0.8em 0;
-  font-size: 13px;
-}
+.md-body table { border-collapse: collapse; margin: 0.8em 0; font-size: 13px; width: 100%; }
 .md-body th, .md-body td {
   border: 1px solid var(--border-hair);
   padding: 6px 10px;
   text-align: left;
 }
-.md-body th { background: var(--bg-muted); font-weight: 500; }
-.md-body a { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
+.md-body th { background: var(--bg-muted); font-weight: 600; }
+.md-body tbody tr:nth-child(even) td { background: var(--bg-sunken); }
+.md-body a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  text-decoration-color: var(--border-strong);
+}
+.md-body a:hover { text-decoration-color: var(--accent); }
 .md-body blockquote {
   margin: 0.8em 0;
   padding-left: 14px;
   border-left: 2px solid var(--border-strong);
   color: var(--text-secondary);
 }
-
-/* Antd overrides where the design token doesn't reach */
-.ant-btn-primary { font-weight: 500; }
-.ant-input, .ant-input-affix-wrapper {
-  font-family: var(--font-sans);
-}
-.ant-modal-content { border-radius: var(--radius-lg) !important; }
-
-/* Streaming cursor — blinks at the end of in-flight text */
-.streaming-cursor {
-  display: inline-block;
-  margin-left: 2px;
-  color: var(--text-secondary);
-  animation: streaming-blink 1s steps(2, start) infinite;
-}
-@keyframes streaming-blink { to { visibility: hidden; } }
-@media (prefers-reduced-motion: reduce) {
-  .streaming-cursor { animation: none; opacity: 0.6; }
-}
-
-/* ======================================================================
-   Code blocks with syntax highlighting + copy button
-   ====================================================================== */
-.code-block-wrap {
-  position: relative;
-  margin: 0.9em 0;
-}
-.code-block-wrap pre {
-  margin: 0 !important;
-}
-.code-block-lang {
-  position: absolute;
-  top: 8px;
-  left: 14px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 11px;
-  color: var(--text-tertiary);
-  text-transform: lowercase;
-  letter-spacing: 0.02em;
-  pointer-events: none;
-  z-index: 1;
-}
-.code-block-lang + pre { padding-top: 28px !important; }
-.code-block-copy {
-  position: absolute !important;
-  top: 6px;
-  right: 6px;
-  opacity: 0;
-  transition: opacity 120ms ease;
-  z-index: 2;
-  background: var(--bg-surface) !important;
-  border: 1px solid var(--border-hair) !important;
-  color: var(--text-secondary) !important;
-}
-.code-block-wrap:hover .code-block-copy,
-.code-block-copy:focus-visible { opacity: 1; }
-
-/* Table polish — alternating rows + a little breathing room */
-.md-body table { width: 100%; }
-.md-body tbody tr:nth-child(even) td { background: var(--bg-sunken); }
-.md-body thead th { font-weight: 600; }
-
-/* Headings inside a response — tighter than the page defaults */
 .md-body h1, .md-body h2, .md-body h3 {
   font-family: var(--font-serif);
   line-height: 1.3;
@@ -214,27 +213,67 @@ code, pre, .mono { font-family: var(--font-mono); font-size: 13px; }
 .md-body > h2:first-child,
 .md-body > h3:first-child { margin-top: 0; }
 
-/* Lists: a touch more breathing room between items */
-.md-body ul, .md-body ol { padding-left: 1.4em; }
-.md-body li + li { margin-top: 0.25em; }
-.md-body li > p { margin: 0.25em 0; }
+/* ===== Antd overrides ===== */
+.ant-btn-primary {
+  font-weight: 500;
+  background: var(--accent);
+}
+.ant-btn-primary:not(:disabled):hover { background: var(--accent-hover) !important; }
+.ant-btn-primary:not(:disabled):active { background: var(--accent-active) !important; }
 
-/* Action row on assistant messages — fade in, don't reserve layout */
+.ant-input, .ant-input-affix-wrapper { font-family: var(--font-sans); }
+.ant-modal-content { border-radius: var(--radius-lg) !important; }
+
+/* Streaming cursor */
+.streaming-cursor {
+  display: inline-block;
+  margin-left: 2px;
+  color: var(--text-secondary);
+  animation: streaming-blink 1s steps(2, start) infinite;
+}
+@keyframes streaming-blink { to { visibility: hidden; } }
+@media (prefers-reduced-motion: reduce) {
+  .streaming-cursor { animation: none; opacity: 0.6; }
+}
+
+/* ===== Code blocks with syntax highlighting + copy button ===== */
+.code-block-wrap { position: relative; margin: 0.9em 0; }
+.code-block-wrap pre { margin: 0 !important; }
+.code-block-lang {
+  position: absolute;
+  top: 8px; left: 14px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  color: var(--text-tertiary);
+  text-transform: lowercase;
+  letter-spacing: 0.02em;
+  pointer-events: none;
+  z-index: 1;
+}
+.code-block-lang + pre { padding-top: 28px !important; }
+.code-block-copy {
+  position: absolute !important;
+  top: 6px; right: 6px;
+  opacity: 0;
+  transition: opacity 120ms ease;
+  z-index: 2;
+  background: var(--bg-surface) !important;
+  border: 1px solid var(--border-hair) !important;
+  color: var(--text-secondary) !important;
+}
+.code-block-wrap:hover .code-block-copy,
+.code-block-copy:focus-visible { opacity: 1; }
+
+/* Action row on assistant messages */
 .message-actions button { color: var(--text-tertiary) !important; }
 .message-actions button:hover { color: var(--text-primary) !important; }
 
-/* Pre-token skeleton (shimmer while the agent is still thinking) */
+/* Pre-token skeleton (shimmer) */
 .response-skeleton { margin: 6px 0 2px; }
 .response-skeleton .skeleton-line {
-  height: 12px;
-  margin: 8px 0;
-  border-radius: 4px;
-  background: linear-gradient(
-    90deg,
-    var(--bg-muted) 0%,
-    var(--bg-sunken) 50%,
-    var(--bg-muted) 100%
-  );
+  height: 12px; margin: 8px 0; border-radius: 4px;
+  background: linear-gradient(90deg,
+    var(--bg-muted) 0%, var(--bg-sunken) 50%, var(--bg-muted) 100%);
   background-size: 200% 100%;
   animation: skeleton-shimmer 1.4s ease-in-out infinite;
 }
@@ -243,8 +282,76 @@ code, pre, .mono { font-family: var(--font-mono); font-size: 13px; }
   100% { background-position: -200% 0; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .response-skeleton .skeleton-line {
-    animation: none;
-    background: var(--bg-muted);
-  }
+  .response-skeleton .skeleton-line { animation: none; background: var(--bg-muted); }
 }
+
+/* ===== Sources panel ===== */
+.sources-panel { margin-top: 14px; border-top: 1px solid var(--border-hair); padding-top: 10px; }
+.sources-toggle {
+  display: inline-flex; align-items: center; gap: 10px;
+  background: none; border: none; padding: 4px 0; cursor: pointer;
+  color: var(--text-secondary); font-size: 13px; font-family: inherit;
+}
+.sources-toggle:hover { color: var(--text-primary); }
+.sources-toggle-label { font-weight: 500; }
+.sources-toggle-count { color: var(--text-tertiary); }
+.sources-list { display: flex; flex-direction: column; gap: 10px; margin-top: 10px; }
+.source-item {
+  background: var(--bg-sunken);
+  border: 1px solid var(--border-hair);
+  border-radius: var(--radius); padding: 10px 12px;
+}
+.source-item-head {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-size: 13px;
+}
+/* Source index number uses the 10% accent — intentional */
+.source-index {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 20px; height: 20px;
+  font-size: 11px; font-weight: 600;
+  color: var(--accent); background: var(--accent-muted);
+  border: 1px solid transparent; border-radius: 999px;
+}
+.source-icon { color: var(--text-tertiary); font-size: 14px; }
+.source-title {
+  font-weight: 500; color: var(--text-primary);
+  flex: 1; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.source-chip {
+  margin: 0 !important; font-size: 11px !important;
+  border-radius: 4px !important; line-height: 1.4;
+  padding: 0 6px !important;
+}
+.source-chip-sim {
+  color: var(--accent-text) !important;
+  border-color: var(--border-hair) !important;
+  background: var(--accent-muted) !important;
+}
+.source-rowcount { color: var(--text-tertiary); font-size: 12px; margin-left: 4px; }
+.source-excerpt {
+  margin: 8px 0 0 !important; padding: 0 0 0 10px !important;
+  border-left: 2px solid var(--border-strong) !important;
+  color: var(--text-secondary) !important;
+  font-size: 13px; line-height: 1.5; font-style: normal !important;
+}
+.source-sql-wrap { position: relative; margin-top: 8px; }
+.source-sql {
+  margin: 0 !important; padding: 8px 10px !important;
+  background: var(--bg-surface) !important;
+  border: 1px solid var(--border-hair) !important;
+  border-radius: 4px;
+  font-size: 12px; overflow-x: auto;
+}
+.source-sql code {
+  background: transparent !important; padding: 0 !important;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  white-space: pre;
+}
+.source-sql-copy {
+  position: absolute !important; top: 4px; right: 4px;
+  opacity: 0; transition: opacity 120ms ease;
+  color: var(--text-tertiary) !important;
+}
+.source-sql-wrap:hover .source-sql-copy,
+.source-sql-copy:focus-visible { opacity: 1; }

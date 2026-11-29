@@ -18,7 +18,8 @@ import { ThinkingPanel } from './ThinkingPanel'
 import { AnalyticsRenderer } from '@/components/analytics/AnalyticsRenderer'
 import { ApprovalCard, type ApprovalEvent } from '@/components/approval/ApprovalCard'
 import { CodeBlock } from './CodeBlock'
-import type { Message } from '@/types'
+import { SourcesPanel } from './SourcesPanel'
+import type { Message, Source } from '@/types'
 
 const MARKDOWN_COMPONENTS = {
   code: CodeBlock as any,
@@ -29,15 +30,17 @@ interface Props {
   streaming?: boolean
   streamingSteps?: Message['steps']
   streamingAttachments?: any[]
+  streamingSources?: Source[]
   streamingApprovals?: ApprovalEvent[]
 }
 
 function MessageBubbleImpl({
-  message, streaming, streamingSteps, streamingAttachments, streamingApprovals,
+  message, streaming, streamingSteps, streamingAttachments, streamingSources, streamingApprovals,
 }: Props) {
   const isUser = message.role === 'user'
   const steps = streaming ? streamingSteps : message.steps
   const attachments = streaming ? streamingAttachments : message.attachments
+  const sources = streaming ? (streamingSources ?? []) : (message.sources ?? [])
   const approvals = streaming ? (streamingApprovals ?? []) : []
 
   if (isUser) {
@@ -143,6 +146,11 @@ function MessageBubbleImpl({
         <AnalyticsRenderer attachments={attachments} />
       )}
 
+      {/* Sources — citations the agent used to ground this reply.
+          Appears whether streaming or settled; the component hides
+          itself when the list is empty, so it's safe for chitchat too. */}
+      {sources.length > 0 && <SourcesPanel sources={sources} />}
+
       {/* Feedback row — copy + thumbs */}
       {!streaming && message.content && (
         <div className="message-actions" style={{ display: 'flex', gap: 2, marginTop: 10 }}>
@@ -196,6 +204,7 @@ export const MessageBubble = memo(MessageBubbleImpl, (prev, next) => {
   if (prev.streaming !== next.streaming) return false
   if ((prev.streamingSteps?.length ?? 0) !== (next.streamingSteps?.length ?? 0)) return false
   if ((prev.streamingAttachments?.length ?? 0) !== (next.streamingAttachments?.length ?? 0)) return false
+  if ((prev.streamingSources?.length ?? 0) !== (next.streamingSources?.length ?? 0)) return false
   if ((prev.streamingApprovals?.length ?? 0) !== (next.streamingApprovals?.length ?? 0)) return false
   // Catch step-status transitions (running → complete) without a length change.
   const prevStepKey = prev.streamingSteps?.map(s => s.status).join('|') ?? ''

@@ -110,6 +110,21 @@ class Message(models.Model):
                   "chart data (for Recharts), downloadable file references, etc.",
     )
 
+    # The grounding evidence the agent actually used to write this reply.
+    # Shape: a list of dicts, each with `kind` and kind-specific fields.
+    #   {"kind": "document", "document_id": "...", "title": "NDA.docx",
+    #    "page_number": 3, "chunk_index": 2, "similarity": 0.586,
+    #    "excerpt": "..."}
+    #   {"kind": "database", "datasource_id": "...", "datasource_name": "chatbot",
+    #    "query": "SELECT ...", "rowcount": 12, "tables": ["public.users"]}
+    # The UI renders these as citations under the response so the user can
+    # verify where each claim came from.
+    sources = models.JSONField(
+        default=list, blank=True,
+        help_text="Evidence used to ground this reply — document chunks that "
+                  "were retrieved and/or SQL queries that were executed.",
+    )
+
     # User feedback
     rating = models.SmallIntegerField(
         null=True, blank=True,

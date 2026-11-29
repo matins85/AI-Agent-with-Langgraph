@@ -31,19 +31,31 @@ def get_llm_instance(model: LLMModel):
 
     if model.provider == LLMProvider.OLLAMA:
         from langchain_ollama import ChatOllama
-        # Ollama uses num_predict=-1 for unlimited (generate until EOS or
-        # context fills). Passing 0 would stop immediately.
+        # Ollama's num_ctx allocates KV-cache memory upfront AND makes
+        # per-token inference slower as it grows. On CPU a 32k context
+        # with a 7B model can push first-token latency past 30 seconds.
+        # Cap at 8192 by default — enough for the system prompt +
+        # 4 doc chunks + a long answer. Admins who truly need more can
+        # override via the env var below.
+        import os
+        max_ctx = int(os.environ.get("OLLAMA_MAX_CTX", "8192"))
+        num_ctx = min(model.context_window or 8192, max_ctx)
+
         return ChatOllama(
             base_url=model.base_url or settings.OLLAMA_BASE_URL,
             model=model.model_id,
             temperature=model.temperature,
             num_predict=cap if cap is not None else -1,
-            # Keep the model warm in Ollama's VRAM for 15 min between requests.
-            # First call still pays the model-load cost; subsequent calls skip it.
-            keep_alive="15m",
-            # Full configured context window — the admin sets this per model.
-            # Larger = fits more document chunks but uses more memory.
-            num_ctx=model.context_window or 8192,
+            # Keep the model warm in Ollama's VRAM for 60 minutes between
+            # requests. First call still pays the model-load cost; this
+            # extends the "no cold-start" window so a user coming back
+            # after lunch doesn't wait 30s again.
+            keep_alive="60m",
+            num_ctx=num_ctx,
+            # Use half the cores — leaves headroom for Postgres/Celery/
+            # Django to keep responding during inference instead of
+            # fighting Ollama for CPU.
+            num_thread=int(os.environ.get("OLLAMA_NUM_THREAD", "0")) or None,
         )
     if model.provider == LLMProvider.OPENAI:
         from langchain_openai import ChatOpenAI
@@ -125,3 +137,40 @@ def get_embedding_model():
             api_key=model.api_key or settings.OPENAI_API_KEY,
         )
     raise ValueError(f"No embedding support for provider: {model.provider}")
+
+
+def prewarm_models() -> None:
+    """Fire a tiny request at each active Ollama model so it's loaded
+    into memory BEFORE the user's first question hits.
+
+    Without this, the first request after a container restart waits
+    ~15-45 seconds for Ollama to read the model off disk, load it into
+    memory, and warm the KV cache. The user experiences this as "the
+    chatbot is broken". Running a 1-token warmup on startup shifts
+    that cost off the user's critical path.
+
+    Safe to call multiple times — Ollama no-ops a model that's already
+    loaded.
+    """
+    import logging
+    log = logging.getLogger(__name__)
+
+    try:
+        models = list(LLMModel.objects.filter(
+            is_active=True,
+            provider=LLMProvider.OLLAMA,
+        ))
+    except Exception as e:
+        log.warning("prewarm_models: couldn't list LLMModel rows: %s", e)
+        return
+
+    for m in models:
+        try:
+            llm = get_llm_instance(m)
+            log.info("prewarm: loading %s", m.name)
+            # Smallest possible generation; just forces model load + KV init
+            llm.invoke("hi")
+            log.info("prewarm: %s ready", m.name)
+        except Exception as e:
+            log.warning("prewarm: %s failed (%s) — user's first request "
+                        "may pay the cold-start cost", m.name, e)

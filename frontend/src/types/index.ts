@@ -80,6 +80,31 @@ export interface Conversation {
   updated_at: string
 }
 
+export interface DocumentSource {
+  kind: 'document'
+  document_id?: string
+  chunk_id?: string
+  title: string
+  page_number?: number | null
+  chunk_index?: number | null
+  section?: string | null
+  similarity: number
+  excerpt: string
+}
+
+export interface DatabaseSource {
+  kind: 'database'
+  datasource_id?: string
+  datasource_name: string
+  query?: string | null
+  operation?: string
+  tables?: string[]
+  rowcount?: number | null
+  truncated?: boolean
+}
+
+export type Source = DocumentSource | DatabaseSource
+
 export interface Message {
   id: string
   conversation: string
@@ -89,6 +114,7 @@ export interface Message {
   reformulated_query?: string
   scores?: Record<string, number>
   attachments?: any[]
+  sources?: Source[]
   rating?: number | null
   steps?: AgentStep[]
   created_at: string

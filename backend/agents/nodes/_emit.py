@@ -76,12 +76,26 @@ def run_node(node_name: str, summary: str, fn: Callable[[Dict[str, Any]], Dict[s
 
     Nodes that want finer control (streaming tokens, multiple sub-steps)
     can skip this wrapper and call emit_step/finish_step themselves.
+
+    Prints a [timing] line to stdout so you can see at a glance which
+    node is eating the latency budget. This is the single biggest aid
+    in diagnosing "the agent feels slow" complaints — look at the first
+    big number and you know where to optimise.
     """
     emit_step(state, node_name, summary)
+    t0 = time.perf_counter()
     try:
         update = fn(state) or {}
-        finish_step(state, node_name, "complete", summary, details={"keys": list(update.keys())})
+        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        print(f"[timing] {node_name:22s} {elapsed_ms:>6d} ms", flush=True)
+        finish_step(
+            state, node_name, "complete", summary,
+            details={"keys": list(update.keys()), "duration_ms": elapsed_ms},
+        )
         return update
     except Exception as exc:
-        finish_step(state, node_name, "failed", f"{summary} — {exc.__class__.__name__}: {exc}")
+        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        print(f"[timing] {node_name:22s} {elapsed_ms:>6d} ms  FAILED", flush=True)
+        finish_step(state, node_name, "failed",
+                    f"{summary} — {exc.__class__.__name__}: {exc}")
         raise
