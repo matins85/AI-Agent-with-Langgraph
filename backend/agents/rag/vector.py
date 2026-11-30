@@ -8,9 +8,29 @@ tables, no Postgres log noise.
 """
 from __future__ import annotations
 import logging
+import re
 from typing import List, Dict, Any, Optional
 
 logger = logging.getLogger(__name__)
+
+# tabular_ingest.py creates every upload table as `<base>_<8hex>` in the
+# `uploads` schema (see documents/tabular_ingest.py:135-137). When the
+# same file is re-uploaded, each try makes a new table with a different
+# 8-hex suffix. Semantic search then returns all copies as equally
+# relevant, and the LLM writes UNION ALL across every copy — producing
+# duplicate rows and nonsense counts. We dedupe on this pattern.
+_UPLOAD_SUFFIX_RE = re.compile(r"_[0-9a-f]{8}$")
+
+
+def _upload_base_name(schema: str, table: str) -> Optional[str]:
+    """If this looks like one of our upload tables, return its base
+    name (what the user called the file); otherwise None."""
+    if schema != "uploads":
+        return None
+    m = _UPLOAD_SUFFIX_RE.search(table or "")
+    if not m:
+        return None
+    return table[: m.start()]
 
 
 def vector_retrieve(
@@ -159,7 +179,8 @@ def find_relevant_tables(
                     score -= 0.05
                 scored.append((score, t))
             scored.sort(key=lambda x: -x[0])
-            tables = [t for _, t in scored[:limit]]
+            tables = _dedupe_upload_duplicates([t for _, t in scored])
+            tables = tables[:limit]
             if tables:
                 return _serialise(tables)
         except Exception as exc:
@@ -181,7 +202,44 @@ def find_relevant_tables(
                 - (2 if (t.row_count or 0) == 0 else 0)
         scored.append((score, t))
     scored.sort(key=lambda x: (-x[0], -(x[1].row_count or 0)))
-    return _serialise([t for _, t in scored[:limit]])
+    tables = _dedupe_upload_duplicates([t for _, t in scored])
+    return _serialise(tables[:limit])
+
+
+def _dedupe_upload_duplicates(tables: List[Any]) -> List[Any]:
+    """Collapse re-uploads of the same file to a single table.
+
+    When a user re-uploads health_facilities_2.xlsx three times, we get
+    three tables: health_facilities_2_086fa4e4, _e19a3deb, _c369167c.
+    They have the same columns and (usually) the same rows. If we hand
+    every copy to the LLM, it writes UNION ALL across all three, which
+    duplicates every row. So we group by (datasource, upload_base_name)
+    and keep the richest one: most rows first, then most recent.
+
+    Non-upload tables are passed through untouched.
+    """
+    seen_groups: Dict[tuple, Any] = {}
+    kept: List[Any] = []
+    for t in tables:
+        base = _upload_base_name(t.schema_name, t.table_name)
+        if base is None:
+            kept.append(t)
+            continue
+        group_key = (t.datasource_id, base)
+        prev = seen_groups.get(group_key)
+        if prev is None:
+            seen_groups[group_key] = t
+            kept.append(t)
+            continue
+        # Pick the richer / newer table as the group's representative.
+        prev_rows = prev.row_count or 0
+        this_rows = t.row_count or 0
+        if (this_rows, t.created_at) > (prev_rows, prev.created_at):
+            # Replace the previously-kept representative in-place so the
+            # original ordering by score is preserved.
+            kept[kept.index(prev)] = t
+            seen_groups[group_key] = t
+    return kept
 
 
 def _serialise(tables) -> List[Dict[str, Any]]:

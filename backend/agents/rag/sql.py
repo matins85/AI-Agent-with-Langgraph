@@ -59,6 +59,127 @@ def _contains_placeholder(sql: str) -> Optional[str]:
     return None
 
 
+# Any identifier after FROM / JOIN / INTO / UPDATE / TABLE is a table
+# reference. Keywords are matched case-insensitively and we accept
+# "schema"."table" or schema.table or plain table, with optional
+# double-quotes. Subqueries ("FROM (") are skipped by the next-char check.
+_TABLE_REF_RE = _re.compile(
+    r"""\b(?:FROM|JOIN|INTO|UPDATE|TABLE)\s+
+        (?!(?:ONLY|LATERAL)\b)           # drop keyword-modifiers
+        (?!\()                           # skip subqueries: FROM (SELECT ...)
+        ("?[A-Za-z_][\w$]*"?             # schema OR bare table
+         (?:\."?[A-Za-z_][\w$]*"?)?)     # optional .table part
+    """,
+    _re.IGNORECASE | _re.VERBOSE,
+)
+
+# Words that can follow FROM / JOIN but aren't real table identifiers
+# (SQL keywords, CTE aliases we just created, or VALUES clauses).
+_NON_TABLE_TOKENS = frozenset({
+    "select", "lateral", "values", "unnest", "generate_series",
+    "pg_catalog", "information_schema",
+})
+
+
+def _extract_table_refs(sql: str) -> List[str]:
+    """Return the distinct table references in a SQL statement.
+
+    Picks up FROM, JOIN, INTO, UPDATE, TABLE targets. Pure regex (no
+    sqlglot dep); good enough to catch stale `uploads.<slug>` references
+    before they hit the DB. Subqueries and CTEs are skipped.
+    """
+    cte_names = set()
+    # Strip the CTE names (WITH foo AS (...), bar AS (...)) so we don't
+    # treat the CTE alias as a "missing" table on the next FROM.
+    for m in _re.finditer(
+        r"\bWITH\s+(.*?)\s+AS\s*\(", sql, flags=_re.IGNORECASE | _re.DOTALL
+    ):
+        for n in _re.findall(r"[A-Za-z_][\w$]*", m.group(1)):
+            cte_names.add(n.lower())
+
+    refs: List[str] = []
+    seen = set()
+    for m in _TABLE_REF_RE.finditer(sql):
+        ref = m.group(1).replace('"', "").strip()
+        low = ref.lower()
+        bare = low.split(".")[-1]
+        if low in _NON_TABLE_TOKENS or bare in _NON_TABLE_TOKENS:
+            continue
+        if bare in cte_names:
+            continue
+        if low in seen:
+            continue
+        seen.add(low)
+        refs.append(ref)
+    return refs
+
+
+def _missing_tables(datasource, sql: str) -> List[str]:
+    """Return the table refs in `sql` that don't exist in this datasource.
+
+    We check against SchemaTable (the agent's source of truth for what
+    exists) rather than hitting the DB catalog, so this is fast and
+    survives transient DB blips. Tables created outside our ETL that
+    happen to exist in Postgres are not counted as missing — in that
+    case the executor will just run the query and surface any real DB
+    error itself.
+    """
+    refs = _extract_table_refs(sql)
+    if not refs:
+        return []
+    try:
+        from datasources.models import SchemaTable
+        known = set()
+        for t in SchemaTable.objects.filter(
+            datasource=datasource
+        ).values("schema_name", "name"):
+            schema = (t["schema_name"] or "").strip()
+            name = (t["name"] or "").strip()
+            if not name:
+                continue
+            if schema:
+                known.add(f"{schema}.{name}".lower())
+            known.add(name.lower())
+    except Exception as exc:
+        logger.debug("missing-table check skipped: %s", exc)
+        return []
+
+    if not known:
+        # No SchemaTable rows for this ds yet (schema hasn't been synced).
+        # Don't block execution on that — the DB can decide.
+        return []
+    return [r for r in refs if r.lower() not in known]
+
+
+def _evict_stale_learned_queries(datasource_id, missing: List[str]) -> int:
+    """Delete any LearnedQuery whose stored SQL still references a now-
+    missing table. Returns how many rows were evicted.
+
+    This stops a stale few-shot example from poisoning future SQL
+    generations: the LLM would otherwise keep seeing the dead table
+    in the prompt and keep writing queries against it.
+    """
+    if not missing:
+        return 0
+    try:
+        from agents.models import LearnedQuery
+        evicted = 0
+        for lq in LearnedQuery.objects.filter(datasource_id=datasource_id):
+            sql_low = (lq.query_text or "").lower()
+            if any(ref.lower() in sql_low for ref in missing):
+                lq.delete()
+                evicted += 1
+        if evicted:
+            logger.info(
+                "Evicted %d stale learned queries referencing missing tables: %s",
+                evicted, missing,
+            )
+        return evicted
+    except Exception as exc:
+        logger.debug("stale learned-query eviction failed: %s", exc)
+        return 0
+
+
 def generate_sql(
     question: str,
     datasource_ids: Optional[List[str]] = None,
@@ -177,6 +298,27 @@ def execute_sql(
             "success": False,
             "error": f"Refused to execute SQL containing a placeholder literal: {offender}",
             "sql": sql,
+        }
+
+    # Stop stale references (deleted upload tables, renamed objects, old
+    # learned-query few-shots) BEFORE they hit the DB and produce a
+    # cryptic "relation does not exist" error. When we catch one, we
+    # also evict the stale learned_query rows that caused it so the
+    # same dead table doesn't keep coming back as a few-shot example.
+    missing = _missing_tables(ds, sql)
+    if missing:
+        _evict_stale_learned_queries(datasource_id, missing)
+        return {
+            "success": False,
+            "error": (
+                f"SQL references table(s) that no longer exist in this "
+                f"data source: {', '.join(missing)}. The data may have "
+                f"been re-uploaded with a new name. Ask again so a fresh "
+                f"query is generated from the current schema."
+            ),
+            "sql": sql,
+            "operation": _classify_operation(sql),
+            "stale_tables": missing,
         }
 
     op = _classify_operation(sql)

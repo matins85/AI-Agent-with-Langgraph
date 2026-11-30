@@ -70,6 +70,9 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     restart: unless-stopped
+    networks:
+      - default
+      - mprediction_network
 
   celery_worker:
     image: chatbot-backend:latest
@@ -193,6 +196,10 @@ services:
     environment:
       - VITE_API_BASE_URL=http://localhost:8000
     restart: unless-stopped
+
+networks:
+  mprediction_network:
+    external: true
 
 volumes:
   postgres_data:

@@ -25,6 +25,24 @@ RUN useradd -m -u 1000 appuser && chown -R appuser:appuser /code
 
 # Python deps — copy requirements first for layer caching
 COPY requirements.txt .
+
+# ------------------------------------------------------------------
+# CPU-only torch BEFORE the main requirements.
+#
+# sentence-transformers depends on torch. Default pypi torch on Linux
+# pulls the full NVIDIA CUDA 13 stack (nvidia-cublas ~513 MB, cudnn,
+# cusparselt, nvshmem, nvjitlink, ...) — ~3 GB of wheels we don't use
+# because we run on CPU inside Docker. The massive downloads also
+# fail frequently on slow / flaky networks with BrokenPipeError.
+#
+# Pinning the PyTorch CPU index gives us a ~200 MB CPU wheel and
+# zero CUDA packages. sentence-transformers then sees torch is
+# already satisfied and does not re-resolve it.
+# ------------------------------------------------------------------
+RUN pip install --no-cache-dir \
+    --index-url https://download.pytorch.org/whl/cpu \
+    "torch>=2.2,<3"
+
 RUN pip install --no-cache-dir -r requirements.txt
 
 # Entrypoint

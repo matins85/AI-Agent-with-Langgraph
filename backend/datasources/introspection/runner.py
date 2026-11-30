@@ -16,13 +16,59 @@ import json
 import logging
 from typing import Dict, List, Any
 
-from django.db import transaction
+from django.db import transaction, IntegrityError
 from django.utils import timezone
 
 from datasources.models import DataSource, SchemaTable, SchemaColumn
 from datasources.connectors import get_connector
 
 logger = logging.getLogger(__name__)
+
+
+def _upsert_schema_table(datasource: DataSource,
+                         schema_name: str,
+                         table_name: str,
+                         max_attempts: int = 3) -> SchemaTable:
+    """Get-or-create a SchemaTable row in a way that survives races with
+    other workers (Celery beat + an admin-triggered sync, for example).
+
+    Each attempt runs in its own transaction so an IntegrityError on one
+    attempt doesn't poison the caller's outer transaction. The common
+    case is one attempt; a race takes two.
+    """
+    for attempt in range(max_attempts):
+        try:
+            with transaction.atomic():
+                obj, _ = SchemaTable.objects.update_or_create(
+                    datasource=datasource,
+                    schema_name=schema_name,
+                    table_name=table_name,
+                    defaults={"last_synced": timezone.now()},
+                )
+                return obj
+        except IntegrityError:
+            # Another worker inserted this exact row between our SELECT
+            # and INSERT. Re-run the whole update_or_create — this time
+            # the SELECT will find it and we'll fall into the UPDATE path.
+            if attempt == max_attempts - 1:
+                # Last-resort fetch: if the row exists now, use it.
+                obj = SchemaTable.objects.filter(
+                    datasource=datasource,
+                    schema_name=schema_name,
+                    table_name=table_name,
+                ).first()
+                if obj is not None:
+                    SchemaTable.objects.filter(pk=obj.pk).update(
+                        last_synced=timezone.now()
+                    )
+                    obj.refresh_from_db()
+                    return obj
+                raise
+            logger.debug(
+                "Race on SchemaTable upsert for %s.%s — retrying",
+                schema_name, table_name,
+            )
+            continue
 
 
 # ======================================================================
@@ -52,16 +98,13 @@ def sync_datasource_schema(datasource: DataSource,
                 inspection = connector.inspect_table(schema_name, table_name)
                 sample = _safe_sample(connector, schema_name, table_name)
 
-                with transaction.atomic():
-                    table_obj, _ = SchemaTable.objects.update_or_create(
-                        datasource=datasource,
-                        schema_name=schema_name,
-                        table_name=table_name,
-                        defaults={
-                            "last_synced": timezone.now(),
-                        },
-                    )
+                # Upsert the SchemaTable row in its OWN transaction so a
+                # race doesn't poison the column-replacement work below.
+                table_obj = _upsert_schema_table(
+                    datasource, schema_name, table_name,
+                )
 
+                with transaction.atomic():
                     # Replace columns — simpler than diffing when the schema changes
                     SchemaColumn.objects.filter(table=table_obj).delete()
                     for col in inspection["columns"]:
@@ -122,11 +165,23 @@ def sync_datasource_schema(datasource: DataSource,
                     {"table": f"{schema_name}.{table_name}", "error": str(exc)[:300]}
                 )
 
-        # Prune tables that no longer exist in the source
-        stale = SchemaTable.objects.filter(datasource=datasource).exclude(
-            schema_name__in=[k[0] for k in seen_keys],
-            table_name__in=[k[1] for k in seen_keys],
-        )
+        # Prune tables that no longer exist in the source.
+        # Build the "keep" set as an OR of (schema, name) pairs — a plain
+        # `schema_name__in=[...], table_name__in=[...]` would keep any row
+        # whose schema is in list A AND name is in list B, which keeps
+        # cross-product matches that are not real table pairs.
+        from django.db.models import Q
+        keep_q = Q()
+        for schema, name in seen_keys:
+            keep_q |= Q(schema_name=schema, table_name=name)
+        if seen_keys:
+            stale = SchemaTable.objects.filter(
+                datasource=datasource
+            ).exclude(keep_q)
+        else:
+            # No tables came back from the connector — be conservative,
+            # don't wipe the catalog.
+            stale = SchemaTable.objects.none()
         summary["pruned"] = stale.count()
         stale.delete()
 

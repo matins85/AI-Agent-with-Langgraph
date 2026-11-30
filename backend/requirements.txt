@@ -63,10 +63,20 @@ langchain-postgres>=0.0.12,<0.1
 pypdf>=5,<6
 python-docx>=1.1,<2
 openpyxl>=3.1,<4
-xlrd>=2.0,<3  # legacy .xls support
+xlrd>=2,<3                 # legacy .xls support for tabular ingest
+python-pptx>=1,<2          # .pptx extraction
+pyarrow>=17,<22            # .parquet ingest + fast csv
 beautifulsoup4>=4.12,<5
 markdown>=3.7,<4
 tiktoken>=0.8,<1
+
+# ==============================================================================
+# Advanced RAG — cross-encoder reranker
+# NOTE: torch is installed separately in the Dockerfile from the PyTorch CPU
+# index to avoid pulling the ~3 GB NVIDIA CUDA wheels. Do NOT add `torch` to
+# this file — it would re-resolve to the GPU build on `pip install`.
+# ==============================================================================
+sentence-transformers>=3,<6
 
 # ==============================================================================
 # Non-Postgres connectors (install what you need)
@@ -119,6 +129,3 @@ pytest-django>=4.9,<5
 gunicorn>=23,<24
 uvicorn[standard]>=0.30,<1
 sentry-sdk>=2,<3
-python-pptx>=1.0,<2  # PPTX text extraction
-pyarrow>=16,<21  # Parquet reader for tabular ingest
-sentence-transformers>=3,<6  # local cross-encoder reranker

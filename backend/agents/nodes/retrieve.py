@@ -4,7 +4,73 @@ from typing import Dict, Any
 
 from ._emit import run_node, emit_tool_call
 from agents.rag.hybrid import hybrid_retrieve
-from agents.rag.sql import execute_sql
+from agents.rag.sql import execute_sql, generate_sql
+
+
+def _run_sql_with_recovery(
+    item: Dict[str, Any], question: str, s: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Execute a planned SQL and recover from two common LLM mistakes:
+
+    1. Stale table reference — the LLM used a table that no longer
+       exists (usually a poisoned learned-query few-shot). We evict
+       the bad few-shot and regenerate the SQL.
+    2. Missing column reference — the LLM asked for a column that
+       isn't on this specific table (e.g., `_row_id` on an old
+       upload table that predates our row-id feature). We regenerate
+       with a hint telling the LLM to avoid that column.
+    """
+    result = execute_sql(item["datasource_id"], item["sql"], limit=10000)
+
+    if result.get("stale_tables"):
+        # One-shot repair. The old few-shot that caused the dead
+        # reference has been deleted inside execute_sql; regenerating
+        # from the same question should now produce clean SQL.
+        fresh = generate_sql(
+            question,
+            datasource_ids=[item["datasource_id"]],
+            mode="read",
+        )
+        if fresh.get("success"):
+            emit_tool_call(
+                s, "sql_regenerate_after_stale",
+                {"stale_tables": result["stale_tables"],
+                 "datasource": item.get("datasource_name")},
+                {"new_sql": fresh["sql"]},
+            )
+            item["sql"] = fresh["sql"]
+            item["tables_used"] = fresh.get("tables_used", [])
+            result = execute_sql(item["datasource_id"], fresh["sql"], limit=10000)
+        return result
+
+    if result.get("missing_column"):
+        # Add a hint to the question so the regenerated SQL avoids
+        # the offending column. The LLM sees the hint as part of the
+        # user's question and plans around it.
+        bad_col = result["missing_column"]
+        hinted = (
+            f"{question}\n\n"
+            f"(Do NOT use the column '{bad_col}' in your query — it does "
+            f"not exist on this table. Use a different column for ordering "
+            f"or filtering if needed, or omit that clause entirely.)"
+        )
+        fresh = generate_sql(
+            hinted,
+            datasource_ids=[item["datasource_id"]],
+            mode="read",
+        )
+        if fresh.get("success"):
+            emit_tool_call(
+                s, "sql_regenerate_after_missing_column",
+                {"missing_column": bad_col,
+                 "datasource": item.get("datasource_name")},
+                {"new_sql": fresh["sql"]},
+            )
+            item["sql"] = fresh["sql"]
+            item["tables_used"] = fresh.get("tables_used", [])
+            result = execute_sql(item["datasource_id"], fresh["sql"], limit=10000)
+
+    return result
 
 
 def retrieve(state: Dict[str, Any]) -> Dict[str, Any]:
@@ -25,11 +91,7 @@ def retrieve(state: Dict[str, Any]) -> Dict[str, Any]:
                         # question; we only cap at a level that protects
                         # against runaway memory, not at one that artificially
                         # chops legitimate list results.
-                        result = execute_sql(
-                            item["datasource_id"],
-                            item["sql"],
-                            limit=10000,
-                        )
+                        result = _run_sql_with_recovery(item, question, s)
                         emit_tool_call(s, "sql_execute",
                                        {"datasource": item.get("datasource_name"),
                                         "sql": item["sql"]},
