@@ -98,7 +98,22 @@ def sync_datasource_schema(datasource: DataSource,
                         inspection=inspection,
                         sample=sample,
                     )
-                    table_obj.save(update_fields=["intelligence", "row_count", "last_synced"])
+                    # Semantic embedding for retrieval (pgvector)
+                    try:
+                        table_obj.embedding = _embed_table(table_obj, inspection)
+                    except Exception as e:
+                        logger.warning("Embedding table %s failed: %s", table_name, e)
+                    # Auto-description if none was set manually
+                    if not table_obj.description and with_llm_gotchas:
+                        try:
+                            table_obj.description = _auto_describe(
+                                table_obj, inspection, sample)
+                        except Exception as e:
+                            logger.debug("Auto-describe %s failed: %s", table_name, e)
+                    table_obj.save(update_fields=[
+                        "intelligence", "row_count", "last_synced",
+                        "embedding", "description",
+                    ])
                 summary["tables_updated"] += 1
 
             except Exception as exc:
@@ -252,3 +267,45 @@ def _extract_json(text: str) -> Dict[str, Any]:
         return json.loads(text[start:end + 1])
     except json.JSONDecodeError:
         return {}
+
+
+def _embed_table(table_obj, inspection) -> list:
+    """Semantic embedding of the table so pgvector can match user questions
+    to the right table without keyword matching."""
+    from agents.llm_factory import get_embedding_model
+    cols = ", ".join(c["name"] for c in inspection.get("columns") or [])
+    text = (
+        f"Table {table_obj.table_name}. "
+        f"Description: {table_obj.description or '(none)'}. "
+        f"Columns: {cols}."
+    )
+    emb = get_embedding_model()
+    return emb.embed_query(text)
+
+
+def _auto_describe(table_obj, inspection, sample) -> str:
+    """Ask the LLM to summarise a new table in one sentence, from column
+    names + a sample row. Only runs when the admin hasn't set a description."""
+    from agents.llm_factory import get_llm_for_role
+    from llm_models.models import LLMRole
+    try:
+        _, llm = get_llm_for_role(LLMRole.REASONING)
+    except Exception:
+        return ""
+    cols = [c["name"] for c in inspection.get("columns") or []]
+    sample_row = sample[0] if sample else {}
+    prompt = (
+        f"In ONE sentence (max 25 words), say what table `{table_obj.table_name}` "
+        f"stores. Base the answer on the columns and sample row — don't guess.\n"
+        f"Columns: {cols}\n"
+        f"Sample row: {sample_row}\n"
+        f"Reply with ONLY the sentence, no quotes, no prefix."
+    )
+    # Keep the output tiny
+    for attr in ("num_predict", "max_tokens", "max_output_tokens"):
+        if hasattr(llm, attr):
+            try: setattr(llm, attr, 60)
+            except Exception: pass
+    resp = llm.invoke(prompt)
+    text = resp.content if hasattr(resp, "content") else str(resp)
+    return text.strip().strip('"').strip()[:300]

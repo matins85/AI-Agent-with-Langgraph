@@ -85,7 +85,9 @@ def generate_sql(
         return {"success": False, "error": "Data source gone"}
 
     schema_context = _render_schema_context(tables)
-    prompt = _build_sql_prompt(question, datasource, schema_context, mode, exhaustive)
+    examples = _find_similar_learned_queries(question, datasource.id)
+    prompt = _build_sql_prompt(
+        question, datasource, schema_context, mode, exhaustive, examples)
 
     from agents.llm_factory import get_llm_for_role
     from llm_models.models import LLMRole
@@ -228,6 +230,21 @@ def _render_schema_context(tables: List[Dict[str, Any]]) -> str:
             lines.append(f"    - {c['name']} {c['data_type']}{flag_str}")
             if c.get("description"):
                 lines.append(f"        # {c['description']}")
+            # Surface column statistics so the LLM writes smarter WHERE
+            # clauses: null rate, distinct count, sample values, min/max.
+            stats = c.get("statistics") or {}
+            hints = []
+            if stats.get("distinct_count") is not None:
+                hints.append(f"distinct={stats['distinct_count']}")
+            if stats.get("null_percentage") is not None:
+                hints.append(f"null={stats['null_percentage']:.0f}%")
+            if stats.get("min") is not None and stats.get("max") is not None:
+                hints.append(f"range=[{stats['min']}..{stats['max']}]")
+            if stats.get("sample_values"):
+                sv = ", ".join(repr(v) for v in list(stats["sample_values"])[:5])
+                hints.append(f"samples=[{sv}]")
+            if hints:
+                lines.append(f"        # stats: {'; '.join(hints)}")
 
         if intel.get("gotchas"):
             lines.append("  GOTCHAS (apply these):")
@@ -255,13 +272,79 @@ def _fetch_columns(table_id: int) -> List[Dict[str, Any]]:
         SchemaColumn.objects
         .filter(table_id=table_id)
         .values("name", "data_type", "is_nullable", "is_primary_key",
-                "is_foreign_key", "foreign_key_ref", "description")
+                "is_foreign_key", "foreign_key_ref", "description",
+                "statistics")
     )
+
+
+def _find_similar_learned_queries(question: str, datasource_id,
+                                  top_k: int = 3) -> List[Dict[str, Any]]:
+    """Return the top-k most semantically similar past successful
+    (question, sql) pairs, used as few-shot examples for the LLM.
+
+    Uses the existing agents.LearnedQuery model (the single source of
+    truth for learned queries across the app)."""
+    try:
+        from agents.models import LearnedQuery
+        from agents.llm_factory import get_embedding_model
+        from pgvector.django import CosineDistance
+
+        if not LearnedQuery.objects.filter(
+                datasource_id=datasource_id, embedding__isnull=False).exists():
+            return []
+        qvec = get_embedding_model().embed_query(question)
+        hits = (
+            LearnedQuery.objects
+            .filter(datasource_id=datasource_id, embedding__isnull=False)
+            .annotate(distance=CosineDistance("embedding", qvec))
+            .order_by("distance")[:top_k]
+        )
+        results = []
+        for lq in hits:
+            sim = 1.0 - float(lq.distance)
+            if sim < 0.6:
+                continue
+            results.append({"question": lq.question, "sql": lq.query_text,
+                            "similarity": round(sim, 2)})
+        return results
+    except Exception as exc:
+        logger.debug("learned-query lookup failed: %s", exc)
+        return []
+
+
+def save_learned_query(question: str, sql: str, datasource_id,
+                       table_ids: List[int],
+                       source: str = "validator_pass") -> None:
+    """Save a successful (question, sql) pair with its embedding so the
+    next semantically similar question gets it as a few-shot example.
+    Uses agents.LearnedQuery (query_text / times_reused schema)."""
+    try:
+        from agents.models import LearnedQuery
+        from agents.llm_factory import get_embedding_model
+
+        existing = LearnedQuery.objects.filter(
+            datasource_id=datasource_id, question=question).first()
+        if existing:
+            existing.times_reused = (existing.times_reused or 0) + 1
+            existing.save(update_fields=["times_reused"])
+            return
+        emb = get_embedding_model().embed_query(question)
+        LearnedQuery.objects.create(
+            datasource_id=datasource_id,
+            question=question,
+            query_text=sql,
+            query_language="sql",
+            embedding=emb,
+            times_reused=0,
+        )
+    except Exception as exc:
+        logger.warning("save_learned_query failed: %s", exc)
 
 
 def _build_sql_prompt(question: str, datasource: DataSource,
                       schema_context: str, mode: str,
-                      exhaustive: bool = False) -> str:
+                      exhaustive: bool = False,
+                      examples: Optional[List[Dict[str, Any]]] = None) -> str:
     dialect = {
         "postgres": "PostgreSQL",
         "mysql": "MySQL",
@@ -290,11 +373,19 @@ def _build_sql_prompt(question: str, datasource: DataSource,
         mode_guidance = ("You may write an INSERT, UPDATE, or DELETE as needed. "
                          "ALWAYS include a WHERE clause on UPDATE/DELETE.")
 
+    examples_block = ""
+    if examples:
+        lines = ["\nSimilar past questions (use their SQL shape as a guide):"]
+        for ex in examples:
+            lines.append(f"  Q: {ex['question']}")
+            lines.append(f"  A: {ex['sql']}")
+        examples_block = "\n".join(lines) + "\n"
+
     return f"""You are an expert {dialect} developer.
 
 Schema:
 {schema_context}
-
+{examples_block}
 User question: {question}
 
 Rules:

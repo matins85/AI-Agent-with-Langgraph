@@ -1,6 +1,7 @@
 """Agent-related persistent state (semantic cache, learned queries)."""
 from django.db import models
 from django.conf import settings
+from pgvector.django import VectorField
 
 
 class SemanticCacheEntry(models.Model):
@@ -33,6 +34,12 @@ class SemanticCacheEntry(models.Model):
         help_text="When this entry was last served. Entries not touched in 30 days "
                   "are evicted by the cleanup task.",
     )
+    # Vector embedding of the question for semantic cache lookup.
+    embedding = VectorField(dimensions=768, null=True, blank=True)
+    # Sources + models_used snapshots at cache time so a cache hit can
+    # repopulate the UI without re-running the pipeline.
+    sources = models.JSONField(default=list, blank=True)
+    models_used = models.JSONField(default=list, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -86,6 +93,8 @@ class LearnedQuery(models.Model):
         help_text="0.0 to 1.0. Starts at 1.0 from positive user feedback; may be lowered "
                   "if later corrections invalidate it.",
     )
+    # Vector embedding of the question for semantic retrieval.
+    embedding = VectorField(dimensions=768, null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:

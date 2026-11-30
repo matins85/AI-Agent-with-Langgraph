@@ -90,6 +90,18 @@ class DocumentChunk(models.Model):
     content = models.TextField(
         help_text="The chunk's text content as it will be fed to the LLM.",
     )
+    # Parent-child retrieval: the small `content` field is what we embed
+    # and search against (tight, precise matches), but `parent_content`
+    # is the LARGER surrounding passage we actually hand to the LLM so
+    # it gets the full context. Both fields come from ingest; retrieval
+    # uses content for matching and parent_content (when present) for
+    # the prompt.
+    parent_content = models.TextField(
+        blank=True,
+        help_text="The larger surrounding passage this chunk belongs to. "
+                  "Fed to the LLM in place of `content` when present so the "
+                  "model sees more context than the tight retrieval unit.",
+    )
     token_count = models.IntegerField(
         default=0,
         help_text="Approximate token count. Used to budget context window usage during retrieval.",
@@ -130,3 +142,38 @@ class DocumentChunk(models.Model):
         indexes = [
             models.Index(fields=["document", "chunk_index"]),
         ]
+
+
+class KnowledgeTriple(models.Model):
+    """One (subject, relation, object) triple extracted from a document
+    chunk. Enables GraphRAG: query-time retrieval of structured facts
+    alongside unstructured text chunks.
+
+    Populated during document ingest by an LLM extractor. Each triple
+    gets its own embedding (concatenation of s/r/o) so a question can
+    semantically match the structure, not just the words.
+    """
+    id = models.BigAutoField(primary_key=True)
+    document = models.ForeignKey(
+        Document, on_delete=models.CASCADE, related_name="triples",
+    )
+    chunk = models.ForeignKey(
+        DocumentChunk, on_delete=models.CASCADE, related_name="triples",
+        null=True, blank=True,
+    )
+    subject = models.CharField(max_length=256)
+    relation = models.CharField(max_length=128)
+    object = models.CharField(max_length=256)
+    embedding = VectorField(dimensions=768, null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "documents_knowledge_triple"
+        indexes = [
+            models.Index(fields=["document"]),
+            models.Index(fields=["subject"]),
+            models.Index(fields=["object"]),
+        ]
+
+    def __str__(self):
+        return f"{self.subject} —[{self.relation}]→ {self.object}"

@@ -80,39 +80,57 @@ def process_document(document_id: str):
         if not text or not text.strip():
             raise ValueError("No readable text could be extracted from this file.")
 
-        chunks = [_sanitize_text(c) for c in _chunk_text(text)]
-        chunks = [c for c in chunks if c.strip()]
-        logger.info("Processing %s: extracted %d chars → %d chunks",
-                    doc.title, len(text), len(chunks))
+        # Parent-child chunking:
+        #   PARENT chunks (large) give the LLM full context at prompt time
+        #   CHILD chunks (small) give precise retrieval matches
+        # Each child remembers its parent's full text.
+        parent_chunks = [_sanitize_text(c) for c in _chunk_text(text, size=3000, overlap=400)]
+        parent_chunks = [c for c in parent_chunks if c.strip()]
+
+        child_records = []
+        for pidx, parent in enumerate(parent_chunks):
+            for child in _chunk_text(parent, size=600, overlap=100):
+                cs = _sanitize_text(child)
+                if cs.strip():
+                    child_records.append((cs, parent))
+
+        chunks_text = [c for c, _ in child_records]
+        logger.info("Processing %s: %d parents → %d child chunks",
+                    doc.title, len(parent_chunks), len(chunks_text))
 
         from agents.llm_factory import get_embedding_model
         embedder = get_embedding_model()
-
-        # Wipe any prior chunks for this document (idempotent re-processing)
         DocumentChunk.objects.filter(document=doc).delete()
-
-        # Batch embed for efficiency — most providers support a list input.
         try:
-            embeddings = embedder.embed_documents(chunks)
+            embeddings = embedder.embed_documents(chunks_text)
         except Exception:
-            embeddings = [embedder.embed_query(c) for c in chunks]
+            embeddings = [embedder.embed_query(c) for c in chunks_text]
 
         chunk_objs = [
             DocumentChunk(
                 document=doc,
                 chunk_index=idx,
                 content=chunk_text,
-                token_count=max(1, len(chunk_text) // 4),  # rough estimate
+                parent_content=parent_text,
+                token_count=max(1, len(chunk_text) // 4),
                 embedding=emb,
             )
-            for idx, (chunk_text, emb) in enumerate(zip(chunks, embeddings))
+            for idx, ((chunk_text, parent_text), emb)
+            in enumerate(zip(child_records, embeddings))
         ]
         DocumentChunk.objects.bulk_create(chunk_objs)
 
-        doc.chunk_count = len(chunks)
+        doc.chunk_count = len(chunks_text)
         doc.page_count = page_count
         doc.status = "ready"
         doc.save(update_fields=["chunk_count", "page_count", "status"])
+
+        # GraphRAG — extract (s,r,o) triples per PARENT chunk (not child,
+        # to minimise LLM calls). Each triple gets its own embedding.
+        try:
+            _extract_triples_for_document(doc, parent_chunks)
+        except Exception as exc:
+            logger.warning("Triple extraction failed for %s: %s", doc.title, exc)
         logger.info("Processed %s → %d chunks ready", doc.title, len(chunks))
         return {"chunks": len(chunks), "pages": page_count}
 
@@ -323,21 +341,53 @@ def _sanitize_text(text: str) -> str:
 # ======================================================================
 # Chunking
 # ======================================================================
-def _chunk_text(text: str) -> list[str]:
+def _chunk_text(text: str, size: int = CHUNK_SIZE,
+                overlap: int = CHUNK_OVERLAP) -> list[str]:
     """Split text using LangChain's recursive splitter, which prefers natural breaks."""
     try:
         from langchain_text_splitters import RecursiveCharacterTextSplitter
         splitter = RecursiveCharacterTextSplitter(
-            chunk_size=CHUNK_SIZE,
-            chunk_overlap=CHUNK_OVERLAP,
+            chunk_size=size,
+            chunk_overlap=overlap,
             separators=["\n\n", "\n", ". ", " ", ""],
         )
         return [c for c in splitter.split_text(text) if c.strip()]
     except ImportError:
-        # Simple sliding-window fallback
         chunks = []
         i = 0
         while i < len(text):
-            chunks.append(text[i:i + CHUNK_SIZE])
-            i += CHUNK_SIZE - CHUNK_OVERLAP
+            chunks.append(text[i:i + size])
+            i += size - overlap
         return [c for c in chunks if c.strip()]
+
+
+def _extract_triples_for_document(doc, parent_chunks):
+    """GraphRAG ingest hook: LLM extracts (s,r,o) triples per parent
+    chunk, embeds each, persists. Skips silently if the LLM is down —
+    document is still ingested and usable via vector/parent chunks."""
+    from documents.models import KnowledgeTriple
+    from agents.rag.advanced import extract_triples
+    from agents.llm_factory import get_embedding_model
+    embedder = get_embedding_model()
+
+    KnowledgeTriple.objects.filter(document=doc).delete()
+    rows = []
+    for parent in parent_chunks:
+        triples = extract_triples(parent)
+        for t in triples:
+            try:
+                emb = embedder.embed_query(f"{t['s']} {t['r']} {t['o']}")
+            except Exception:
+                emb = None
+            rows.append(KnowledgeTriple(
+                document=doc,
+                subject=t["s"][:256],
+                relation=t["r"][:128],
+                object=t["o"][:256],
+                embedding=emb,
+            ))
+        if len(rows) >= 200:
+            KnowledgeTriple.objects.bulk_create(rows)
+            rows = []
+    if rows:
+        KnowledgeTriple.objects.bulk_create(rows)

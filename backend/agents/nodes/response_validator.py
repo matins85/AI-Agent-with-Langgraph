@@ -89,6 +89,15 @@ def response_validator(state: Dict[str, Any]) -> Dict[str, Any]:
         else:
             scores["tier"] = "retry"
 
+        # Learn from this turn: if the response passed and an SQL query
+        # produced the data behind it, save the (question, sql) pair so
+        # the next similar question can use it as a few-shot example.
+        if scores["tier"] in ("pass", "warn"):
+            try:
+                _learn_successful_sql(state)
+            except Exception as exc:
+                logger.debug("learn-sql hook failed: %s", exc)
+
         return {"scores": scores, "validator_notes": parsed.get("notes", "")}
 
     return run_node("response_validator",
@@ -136,3 +145,33 @@ def _deterministic_arithmetic_check(text: str):
     check the simple cases where there are exactly two numbers earlier."""
     # Placeholder for a fuller numerical check — returning None = inconclusive
     return None
+
+
+def _learn_successful_sql(state):
+    """Save successful (question → SQL) pairs so similar future questions
+    can reuse them as few-shot templates."""
+    from agents.rag.sql import save_learned_query
+    from datasources.models import SchemaTable
+
+    question = state.get("reformulated_message") or state.get("raw_message", "")
+    for e in state.get("executed_queries") or []:
+        plan = e.get("plan") or {}
+        result = e.get("result") or {}
+        if not (plan.get("success") and result.get("success")
+                and result.get("rowcount", 0) > 0):
+            continue
+        # Look up the SchemaTable ids for the tables the query touched
+        table_ids = []
+        for t_ref in plan.get("tables_used") or []:
+            # tables_used is "schema.table" or just "table"
+            schema, _, name = t_ref.rpartition(".")
+            qs = SchemaTable.objects.filter(table_name=name)
+            if schema:
+                qs = qs.filter(schema_name=schema)
+            table_ids.extend(qs.values_list("id", flat=True))
+        save_learned_query(
+            question=question,
+            sql=plan["sql"],
+            datasource_id=plan["datasource_id"],
+            table_ids=table_ids,
+        )

@@ -8,6 +8,7 @@ the schema_intelligence pipeline.
 """
 import uuid
 from django.db import models
+from pgvector.django import VectorField
 from common.fields import EncryptedCharField, EncryptedTextField
 
 
@@ -174,9 +175,10 @@ class SchemaTable(models.Model):
     #   }
     intelligence = models.JSONField(default=dict, blank=True)
 
-    # Vector embedding of the table's description + column names,
-    # so the RAG selector can find relevant tables fast.
-    # (Populated by the schema sync job; using pgvector via a raw SQL field later.)
+    # Vector embedding of "table_name + description + column_names".
+    # Populated during schema sync. Lets find_relevant_tables do
+    # semantic similarity lookup via pgvector instead of keyword icontains.
+    embedding = VectorField(dimensions=768, null=True, blank=True)
 
     last_synced = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -286,3 +288,4 @@ class DataSourceGotcha(models.Model):
     class Meta:
         db_table = "datasources_gotcha"
         ordering = ["-created_at"]
+

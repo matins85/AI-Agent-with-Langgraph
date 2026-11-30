@@ -380,6 +380,25 @@ def _render_context(state: AgentState) -> str:
     import json
     parts = []
 
+    # GraphRAG — pull semantically-matched (s, r, o) triples and show
+    # them as structured facts alongside the free-text chunks. Helps the
+    # LLM reason about relationships ("who owns what", "which maps to
+    # which") without re-deriving them from prose.
+    try:
+        from agents.rag.advanced import graph_lookup
+        triples = graph_lookup(
+            state.get("reformulated_message") or state.get("raw_message", ""),
+            user_id=state.get("user_id"),
+            top_k=12,
+        )
+        if triples:
+            lines = ["[KNOWLEDGE GRAPH facts]"]
+            for t in triples:
+                lines.append(f"  • {t['s']} —[{t['r']}]→ {t['o']}  (sim={t['similarity']})")
+            parts.append("\n".join(lines))
+    except Exception:
+        pass
+
     # Clarification banner — the mutation planner needs the user to pick,
     # supply a value, or clarify intent. The system prompt's final rule
     # says to present candidates as a numbered list and ask the user.
@@ -535,6 +554,41 @@ def run_agent_stream(user, conversation_id: Optional[str], message: str) -> Iter
             drained.append(events[last_event_count])
             last_event_count += 1
         return drained
+
+    # --------------------------------------------------------------
+    # Semantic cache — short-circuit before running the whole graph.
+    # --------------------------------------------------------------
+    try:
+        from agents.rag.advanced import cache_lookup
+        hit = cache_lookup(message, user_id=user.id)
+    except Exception:
+        hit = None
+    if hit:
+        # Stream the cached answer word-by-word so it still feels live.
+        yield {"type": "step", "node": "semantic_cache", "status": "complete",
+               "summary": f"Cache hit ({hit['similarity']:.2f} similarity)",
+               "timestamp": time.time()}
+        if hit.get("sources"):
+            yield {"type": "sources", "items": hit["sources"], "timestamp": time.time()}
+        if hit.get("models_used"):
+            yield {"type": "models_used", "items": hit["models_used"],
+                   "timestamp": time.time()}
+        yield _step("response_generator", "running", "Writing answer")
+        for word in hit["answer"].split(" "):
+            yield _token(word + " ")
+        yield _step("response_generator", "complete", "Writing answer")
+        # Persist as a normal assistant turn
+        try:
+            assistant_msg.content = hit["answer"]
+            assistant_msg.sources = hit.get("sources") or []
+            assistant_msg.models_used = hit.get("models_used") or []
+            assistant_msg.scores = hit.get("scores") or {}
+            assistant_msg.save(update_fields=["content", "sources", "models_used", "scores"])
+        except Exception:
+            logger.exception("Failed to persist cached assistant message")
+        yield {"type": "complete", "message_id": str(assistant_msg.id),
+               "conversation_id": str(conv.id)}
+        return
 
     try:
         # --------------------------------------------------------------
@@ -700,6 +754,57 @@ def run_agent_stream(user, conversation_id: Optional[str], message: str) -> Iter
         memory_update(state)
         for ev in _drain():
             yield ev
+
+        # Agentic retry — if the validator flagged the answer as low-
+        # confidence AND we haven't retried yet, run the LLM phase again
+        # with context compression + stricter prompt. Settings threshold
+        # drives the decision; no hardcoded cutoff.
+        try:
+            from agents.rag.advanced import should_retry, compress
+            if not state.get("_retried") and should_retry(state.get("scores") or {}):
+                state["_retried"] = True
+                # Compress existing context to highlight relevant sentences,
+                # then re-generate the answer. We don't re-retrieve — the
+                # material was there, the LLM just didn't use it well.
+                for ctx in state.get("retrieved_context") or []:
+                    if ctx.get("kind") == "documents":
+                        ctx["items"] = compress(message, ctx.get("items") or [])
+                # Re-run the response generator inline. The streaming
+                # feels "live" because the retry happens before the
+                # final persisted content is updated.
+                from agents.llm_factory import get_llm_for_role
+                from llm_models.models import LLMRole
+                try:
+                    _, _llm2 = get_llm_for_role(LLMRole.REASONING)
+                    _ctx = _render_context(state)
+                    _prompt = f"{SYSTEM_PROMPT}\n\nContext:\n{_ctx}\n\nQ: {message}\n\nA:"
+                    _retry = _llm2.invoke(_prompt)
+                    _txt = _retry.content if hasattr(_retry, "content") else str(_retry)
+                    if _txt and len(_txt) > 20:
+                        state["response"] = _txt
+                        assistant_msg.content = _txt
+                        assistant_msg.save(update_fields=["content"])
+                        response_validator(state)   # re-score
+                        for ev in _drain(): yield ev
+                except Exception:
+                    logger.exception("Agentic retry failed; keeping original answer")
+        except Exception:
+            logger.debug("retry hook skipped", exc_info=True)
+
+        # Cache high-confidence answers.
+        try:
+            tier = (state.get("scores") or {}).get("tier")
+            if tier == "pass" and state.get("response"):
+                from agents.rag.advanced import cache_save
+                cache_save(
+                    question=message,
+                    answer=state["response"],
+                    sources=state.get("sources") or [],
+                    models_used=state.get("models_used") or [],
+                    scores=state.get("scores") or {},
+                )
+        except Exception:
+            logger.debug("cache_save skipped", exc_info=True)
 
     except Exception as exc:
         logger.exception("Agent run failed")

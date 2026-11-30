@@ -64,23 +64,70 @@ def _user_has_datasources(
 
 # ---------------------------------------------------------------- workers
 def _retrieve_docs(question: str, user_id: Optional[int]) -> List[Dict[str, Any]]:
+    """Advanced retrieval:
+       1. Query decomposition — LLM splits multi-part questions into
+          atomic sub-questions; each gets its own retrieval pass.
+       2. Multi-query fanout — LLM paraphrases each (sub-)question so
+          related wording in the docs still matches.
+       3. HyDE — also embed the LLM's imagined ideal passage; often finds
+          chunks the raw question wouldn't.
+       4. Dedupe by chunk_id across all retrievals.
+       5. Rerank the merged pool by LLM relevance (against ORIGINAL question).
+       6. Fall back cleanly if any step fails."""
     try:
-        # Full-document retrieval: identify the documents relevant to
-        # the query (by best-matching chunk), then return EVERY chunk
-        # of each relevant document in reading order. The LLM sees the
-        # complete material, not a sample. The real ceiling is the
-        # model's context window (OLLAMA_MAX_CTX).
-        hits = vector_retrieve(
-            question, user_id=user_id,
-            limit=10000, min_similarity=0.0,
-            exhaustive=True,
-        )
-        print(f"[hybrid] vector_retrieve (full-doc): {len(hits)} chunks "
+        from .advanced import preprocess, rerank_ce
+        # PARALLEL preprocessing — all three LLM calls run concurrently.
+        pre = preprocess(question)
+        subs = pre["subqueries"] or [question]
+        hyde_text = pre["hyde"]
+
+        # For each sub-question, use its own rewrites + the HyDE passage.
+        queries: List[str] = []
+        for bq in subs:
+            # Rewrites for the parent question already in pre; sub-queries
+            # inherit the same HyDE text as a shared signal.
+            queries.append(bq)
+            queries.append(hyde_text)
+        for r in pre["rewrites"]:
+            queries.append(r)
+        # Dedupe while preserving order
+        seen_q = set(); unique_queries = []
+        for q in queries:
+            k = q.strip().lower()
+            if k and k not in seen_q:
+                seen_q.add(k); unique_queries.append(q)
+
+        seen = {}
+        for q in unique_queries:
+            try:
+                hits = vector_retrieve(
+                    q, user_id=user_id,
+                    limit=10000, min_similarity=0.0,
+                    exhaustive=True,
+                )
+            except Exception:
+                hits = []
+            for h in hits:
+                cid = h.get("chunk_id")
+                if cid and cid not in seen:
+                    seen[cid] = h
+        merged = list(seen.values())
+        # Cross-encoder rerank against the ORIGINAL question. Local model
+        # is fast; falls back to LLM reranker if the lib isn't installed.
+        ranked = rerank_ce(question, merged)
+        print(f"[hybrid] multi-query retrieve: {len(ranked)} chunks "
+              f"(from {len(unique_queries)} query variants) "
               f"for {question[:60]!r}", flush=True)
-        return hits
+        return ranked
     except Exception as e:
-        print(f"[hybrid ERR] vector_retrieve failed: {e}", flush=True)
-        return []
+        print(f"[hybrid ERR] advanced retrieve failed, falling back: {e}", flush=True)
+        try:
+            return vector_retrieve(
+                question, user_id=user_id,
+                limit=10000, min_similarity=0.0, exhaustive=True,
+            )
+        except Exception:
+            return []
 
 
 def _plan_sql(

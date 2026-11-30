@@ -121,3 +121,4 @@ uvicorn[standard]>=0.30,<1
 sentry-sdk>=2,<3
 python-pptx>=1.0,<2  # PPTX text extraction
 pyarrow>=16,<21  # Parquet reader for tabular ingest
+sentence-transformers>=3,<6  # local cross-encoder reranker

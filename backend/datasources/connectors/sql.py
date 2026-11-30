@@ -300,11 +300,30 @@ class SQLConnector(BaseConnector):
 
 
 def _j(value):
+    """Coerce DB values to JSON-serialisable Python. NaN / Inf become
+    None because JSON spec doesn't permit them — Postgres jsonb rejects
+    the save otherwise."""
     if value is None:
         return None
-    if isinstance(value, (int, float, str, bool)):
+    if isinstance(value, bool):
         return value
-    return str(value)
+    if isinstance(value, (int, float)):
+        import math
+        if isinstance(value, float) and (math.isnan(value) or math.isinf(value)):
+            return None
+        return value
+    if isinstance(value, str):
+        return value
+    # Fallback for date/datetime/decimal/uuid etc.
+    try:
+        import math
+        s = str(value)
+        # Catch "nan"/"NaN"/"inf" that leaked through str()
+        if s.lower() in ("nan", "inf", "-inf"):
+            return None
+        return s
+    except Exception:
+        return None
 
 
 def _coerce_json_safe(row: Dict[str, Any]) -> Dict[str, Any]:

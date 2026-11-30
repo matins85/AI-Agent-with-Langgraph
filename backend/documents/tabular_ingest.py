@@ -199,7 +199,23 @@ def _register_schema(document, table_name: str, original_cols: List[str],
         },
     )
 
+    # Pre-compute the semantic embedding so find_relevant_tables finds
+    # this table immediately, without waiting for the periodic sync.
+    embedding = None
+    try:
+        from agents.llm_factory import get_embedding_model
+        cols = ", ".join(c[0] for c in columns)
+        text = (
+            f"Table {table_name}. "
+            f"Description: imported spreadsheet \"{document.title}\". "
+            f"Columns: {cols}."
+        )
+        embedding = get_embedding_model().embed_query(text)
+    except Exception:
+        pass
+
     tbl = SchemaTable.objects.create(
+        embedding=embedding,
         datasource=ds,
         schema_name=UPLOADS_SCHEMA,
         table_name=table_name,
