@@ -38,15 +38,12 @@ def router(state: Dict[str, Any]) -> Dict[str, Any]:
                 intent = "read"
             return {"intent": intent, "router_reason": parsed.get("reason", "")}
         except Exception:
-            # Fallback to keyword classification
-            low = msg.lower()
-            if any(k in low for k in ("delete", "remove", "update", "insert", "create ", "change ")):
-                return {"intent": "mutation", "router_reason": "mutation keywords detected"}
-            if any(k in low for k in ("how many", "count", "average", "chart", "trend", "compare")):
-                return {"intent": "analytics", "router_reason": "aggregation keywords"}
-            if any(k in low for k in ("hi ", "hello", "thanks", "thank you", "who are you")):
-                return {"intent": "chitchat", "router_reason": "greeting / meta"}
-            return {"intent": "read", "router_reason": "default (read)"}
+            # No LLM available. We do NOT fall back to keyword matching —
+            # hardcoded word lists are brittle and against policy. Default
+            # to a plain read so the pipeline still tries to answer; the
+            # mutation planner has its own safety checks if it turns out
+            # the user wanted a change.
+            return {"intent": "read", "router_reason": "default (no router model available)"}
 
     return run_node("router", "Classifying request type", _work, state)
 
