@@ -14,8 +14,13 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+    # Host port 5433 (not 5432) to avoid clashing with a local Postgres
+    # already running on your Mac (Postgres.app, Herd, or a native install).
+    # Override via DB_HOST_PORT in .env if you want a different number.
+    # The internal port stays 5432 so other containers still talk to
+    # it as `db:5432` on the Docker network — nothing else needs to change.
     ports:
-      - "5432:5432"
+      - "${DB_HOST_PORT:-5433}:5432"
     restart: unless-stopped
 
   redis:
@@ -60,6 +65,9 @@ services:
       - ./backend/.env
     environment:
       - DB_HOST=db
+      # Force INTERNAL postgres port — containers talk to each other
+      # on 5432 inside Docker, no matter what the host-facing port is.
+      - DB_PORT=5432
       - REDIS_URL=redis://redis:6379/0
       - SERVICE_ROLE=web
     depends_on:
@@ -86,6 +94,7 @@ services:
       - ./backend/.env
     environment:
       - DB_HOST=db
+      - DB_PORT=5432
       - REDIS_URL=redis://redis:6379/0
       - SERVICE_ROLE=celery_worker
       - SKIP_SETUP=1
@@ -114,6 +123,7 @@ services:
       - ./backend/.env
     environment:
       - DB_HOST=db
+      - DB_PORT=5432
       - REDIS_URL=redis://redis:6379/0
       - SERVICE_ROLE=celery_ingest
       - SKIP_SETUP=1
@@ -139,6 +149,7 @@ services:
       - ./backend/.env
     environment:
       - DB_HOST=db
+      - DB_PORT=5432
       - REDIS_URL=redis://redis:6379/0
       - SERVICE_ROLE=celery_beat
       - SKIP_SETUP=1
@@ -168,6 +179,7 @@ services:
       - ./backend/.env
     environment:
       - DB_HOST=db
+      - DB_PORT=5432
       - REDIS_URL=redis://redis:6379/0
       - SERVICE_ROLE=flower
       - SKIP_SETUP=1

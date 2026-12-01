@@ -21,6 +21,47 @@ log = logging.getLogger(__name__)
 # floor that still filters obvious noise.
 SIMILARITY_FLOOR = 0.3
 
+# ---------------------------------------------------------------- fast path
+# For a simple question we skip the 3 LLM preprocess calls (decompose,
+# rewrite, hyde) and the 5-to-9 vector searches they produce. That saves
+# 2–5 seconds per question on local models. Complex questions still get
+# the full pipeline.
+#
+# "Simple" is decided by STRUCTURE ALONE — no keyword list, no matching
+# against any specific words. We look only at:
+#   - how many words the question has (length)
+#   - how many clauses it has, counted by clause-separating punctuation
+#     (comma, semicolon, colon) and question marks
+# A short, single-clause question gets the fast path. Longer or
+# multi-clause questions get the full decomposition pipeline, because
+# those are the ones that actually benefit from being split up.
+_SIMPLE_MAX_WORDS = 12
+_SIMPLE_MAX_LIMIT = 30
+
+# Punctuation that separates clauses / multiple asks. Counting these is
+# language-neutral structure detection, not keyword matching.
+_CLAUSE_PUNCT = (",", ";", ":")
+
+
+def _is_simple_question(q: str) -> bool:
+    """Decide if a question is simple enough to skip heavy preprocessing.
+
+    Pure structural signals — never matches against specific words:
+      - word count (short = likely simple)
+      - clause-separating punctuation count (multiple clauses = complex)
+      - multiple question marks (several asks = complex)
+    """
+    q = (q or "").strip()
+    if not q:
+        return True
+    if len(q.split()) > _SIMPLE_MAX_WORDS:
+        return False
+    if any(p in q for p in _CLAUSE_PUNCT):
+        return False
+    if q.count("?") > 1:
+        return False
+    return True
+
 
 # ---------------------------------------------------------------- source checks
 def _user_has_documents(user_id: Optional[int]) -> bool:
@@ -64,7 +105,13 @@ def _user_has_datasources(
 
 # ---------------------------------------------------------------- workers
 def _retrieve_docs(question: str, user_id: Optional[int]) -> List[Dict[str, Any]]:
-    """Advanced retrieval:
+    """Advanced retrieval with a fast path for simple questions.
+
+    SIMPLE questions (short, single-clause) take the FAST path: one
+    vector search, cross-encoder rerank, done. No LLM preprocessing.
+    Saves 2-5 seconds per question.
+
+    COMPLEX questions take the FULL path:
        1. Query decomposition — LLM splits multi-part questions into
           atomic sub-questions; each gets its own retrieval pass.
        2. Multi-query fanout — LLM paraphrases each (sub-)question so
@@ -72,10 +119,28 @@ def _retrieve_docs(question: str, user_id: Optional[int]) -> List[Dict[str, Any]
        3. HyDE — also embed the LLM's imagined ideal passage; often finds
           chunks the raw question wouldn't.
        4. Dedupe by chunk_id across all retrievals.
-       5. Rerank the merged pool by LLM relevance (against ORIGINAL question).
-       6. Fall back cleanly if any step fails."""
+       5. Rerank the merged pool against the ORIGINAL question.
+    """
     try:
         from .advanced import preprocess, rerank_ce
+
+        # ------------------------------------------------------------
+        # FAST PATH — simple question, skip LLM preprocessing
+        # ------------------------------------------------------------
+        if _is_simple_question(question):
+            hits = vector_retrieve(
+                question, user_id=user_id,
+                limit=_SIMPLE_MAX_LIMIT, min_similarity=SIMILARITY_FLOOR,
+                exhaustive=False,
+            ) or []
+            ranked = rerank_ce(question, hits)
+            print(f"[hybrid fast-path] {len(ranked)} chunks "
+                  f"for {question[:60]!r}", flush=True)
+            return ranked
+
+        # ------------------------------------------------------------
+        # FULL PATH — complex question, do the whole pipeline
+        # ------------------------------------------------------------
         # PARALLEL preprocessing — all three LLM calls run concurrently.
         pre = preprocess(question)
         subs = pre["subqueries"] or [question]

@@ -380,6 +380,55 @@ def _build_sources(state: AgentState) -> List[Dict[str, Any]]:
     return sources
 
 
+def _estimate_tokens(text: str) -> int:
+    """Approximate token count. Uses tiktoken when available (accurate for
+    OpenAI/Groq-style tokenizers), else a conservative char heuristic."""
+    if not text:
+        return 0
+    try:
+        import tiktoken
+        return len(tiktoken.get_encoding("cl100k_base").encode(text))
+    except Exception:
+        # ~3.5 chars/token is conservative — overestimates slightly, which
+        # is the safe direction (we'd rather trim a bit more than overflow).
+        return int(len(text) / 3.5) + 1
+
+
+def _budget_context(context_blob: str, model, system_prompt: str,
+                    question: str, reserve_response: int = 1024) -> str:
+    """Trim the retrieved context so the WHOLE prompt fits the model's
+    context window.
+
+    Local Ollama models can be given a huge num_ctx, so exhaustive
+    retrieval fits. Cloud models (Groq, OpenAI) have fixed, often smaller
+    windows — feeding them everything raises context_length_exceeded. We
+    keep the MOST RELEVANT content (the context is already rerank-ordered,
+    best first) and drop the tail that won't fit.
+
+    `model.context_window` is the admin-configured window for this model.
+    We subtract room for the system prompt, the question, the response,
+    and a safety margin, then fit the context into whatever's left.
+    """
+    window = getattr(model, "context_window", None) or 8192
+    overhead = (_estimate_tokens(system_prompt) + _estimate_tokens(question)
+                + reserve_response + 256)  # 256 = framing + safety margin
+    budget = max(window - overhead, window // 4)
+
+    if _estimate_tokens(context_blob) <= budget:
+        return context_blob
+
+    # Over budget — trim. Start from a char estimate, then tighten until
+    # the token count is under budget (tiktoken is exact; the char estimate
+    # only gets us close).
+    approx_chars = budget * 3
+    trimmed = context_blob[:approx_chars]
+    while _estimate_tokens(trimmed) > budget and len(trimmed) > 200:
+        trimmed = trimmed[:int(len(trimmed) * 0.9)]
+    print(f"[graph] context budgeted: {_estimate_tokens(context_blob)} → "
+          f"~{_estimate_tokens(trimmed)} tokens (window={window})", flush=True)
+    return trimmed + "\n\n[Note: context was trimmed to fit this model's window.]"
+
+
 def _render_context(state: AgentState) -> str:
     import json
     parts = []
@@ -674,10 +723,11 @@ def run_agent_stream(user, conversation_id: Optional[str], message: str) -> Iter
                 time.sleep(0.02)
         else:
             llm = None
+            _reasoning_model = None
             try:
                 from agents.llm_factory import get_llm_for_role
                 from llm_models.models import LLMRole
-                _, llm = get_llm_for_role(LLMRole.REASONING)
+                _reasoning_model, llm = get_llm_for_role(LLMRole.REASONING)
             except RuntimeError:
                 text = "No LLM is available right now. Configure one under Models."
                 for word in text.split(" "):
@@ -687,6 +737,13 @@ def run_agent_stream(user, conversation_id: Optional[str], message: str) -> Iter
 
             if llm is not None:
                 context_blob = _render_context(state)
+                # Fit the context to the active model's window. Essential
+                # for cloud models (Groq/OpenAI) whose windows are smaller
+                # than a local Ollama num_ctx — otherwise we overflow with
+                # context_length_exceeded.
+                if _reasoning_model is not None:
+                    context_blob = _budget_context(
+                        context_blob, _reasoning_model, SYSTEM_PROMPT, question)
                 prompt = f"{SYSTEM_PROMPT}\n\nContext:\n{context_blob}\n\nQ: {question}\n\nA:"
                 print(f"[graph] calling llm.stream — prompt_len={len(prompt)} chars", flush=True)
                 try:
@@ -779,8 +836,10 @@ def run_agent_stream(user, conversation_id: Optional[str], message: str) -> Iter
                 from agents.llm_factory import get_llm_for_role
                 from llm_models.models import LLMRole
                 try:
-                    _, _llm2 = get_llm_for_role(LLMRole.REASONING)
+                    _model2, _llm2 = get_llm_for_role(LLMRole.REASONING)
                     _ctx = _render_context(state)
+                    if _model2 is not None:
+                        _ctx = _budget_context(_ctx, _model2, SYSTEM_PROMPT, message)
                     _prompt = f"{SYSTEM_PROMPT}\n\nContext:\n{_ctx}\n\nQ: {message}\n\nA:"
                     _retry = _llm2.invoke(_prompt)
                     _txt = _retry.content if hasattr(_retry, "content") else str(_retry)

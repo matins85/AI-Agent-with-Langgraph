@@ -104,32 +104,72 @@ def sync_datasource_schema(datasource: DataSource,
                     datasource, schema_name, table_name,
                 )
 
-                with transaction.atomic():
-                    # Replace columns — simpler than diffing when the schema changes
-                    SchemaColumn.objects.filter(table=table_obj).delete()
-                    for col in inspection["columns"]:
-                        stats: Dict[str, Any] = {}
-                        if with_statistics and hasattr(connector, "column_statistics"):
-                            try:
-                                stats = connector.column_statistics(
-                                    schema_name, table_name,
-                                    col["name"], col["type"],
-                                )
-                            except Exception as exc:
-                                logger.debug("stats failed for %s.%s: %s",
-                                             table_name, col["name"], exc)
+                # Compute column statistics first, OUTSIDE the DB
+                # transaction, because stats calls hit the target DB
+                # and can be slow — we don't want to hold a lock on
+                # the catalog row for the whole stats pass.
+                enriched_cols: List[Dict[str, Any]] = []
+                for col in inspection["columns"]:
+                    stats: Dict[str, Any] = {}
+                    if with_statistics and hasattr(connector, "column_statistics"):
+                        try:
+                            stats = connector.column_statistics(
+                                schema_name, table_name,
+                                col["name"], col["type"],
+                            )
+                        except Exception as exc:
+                            logger.debug("stats failed for %s.%s: %s",
+                                         table_name, col["name"], exc)
+                    enriched_cols.append({**col, "statistics": stats})
 
-                        SchemaColumn.objects.create(
+                with transaction.atomic():
+                    # Lock this SchemaTable row for the duration of the
+                    # column replacement. If another worker is already
+                    # syncing the same table, this blocks until they
+                    # finish and then runs on the up-to-date columns.
+                    table_obj = (
+                        SchemaTable.objects
+                        .select_for_update()
+                        .get(pk=table_obj.pk)
+                    )
+
+                    # Single-statement upsert: INSERT ... ON CONFLICT
+                    # (table_id, name) DO UPDATE. No race window at all
+                    # because Postgres handles the conflict atomically.
+                    # Also wipes columns that no longer exist on the
+                    # source table so the catalog stays in sync.
+                    current_names = {c["name"] for c in enriched_cols}
+                    SchemaColumn.objects.filter(
+                        table=table_obj
+                    ).exclude(name__in=current_names).delete()
+
+                    col_objs = [
+                        SchemaColumn(
                             table=table_obj,
-                            name=col["name"],
-                            data_type=col["type"],
-                            is_nullable=col.get("nullable", True),
-                            is_primary_key=col.get("is_primary_key", False),
-                            is_foreign_key=col.get("is_foreign_key", False),
-                            foreign_key_ref=col.get("foreign_key_ref", ""),
-                            statistics=stats,
+                            name=c["name"],
+                            data_type=c["type"],
+                            is_nullable=c.get("nullable", True),
+                            is_primary_key=c.get("is_primary_key", False),
+                            is_foreign_key=c.get("is_foreign_key", False),
+                            foreign_key_ref=c.get("foreign_key_ref", ""),
+                            statistics=c["statistics"],
                         )
-                        summary["columns_updated"] += 1
+                        for c in enriched_cols
+                    ]
+                    if col_objs:
+                        SchemaColumn.objects.bulk_create(
+                            col_objs,
+                            update_conflicts=True,
+                            unique_fields=["table", "name"],
+                            update_fields=[
+                                "data_type", "is_nullable",
+                                "is_primary_key", "is_foreign_key",
+                                "foreign_key_ref", "statistics",
+                            ],
+                        )
+                    summary["columns_updated"] += len(col_objs)
+                    # Grab the last stats block for the row_count seed below.
+                    stats = enriched_cols[-1]["statistics"] if enriched_cols else {}
 
                     # Seed row_count from the first column's statistics if we have it
                     first_stats = stats or {}

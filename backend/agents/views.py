@@ -21,6 +21,7 @@ and receives Server-Sent Events as the graph runs:
 """
 import json
 import logging
+import time
 from asgiref.sync import sync_to_async
 from django.http import StreamingHttpResponse, JsonResponse
 from rest_framework.views import APIView
@@ -34,6 +35,15 @@ logger = logging.getLogger(__name__)
 # next() so StopIteration doesn't have to be marshalled across the thread
 # boundary (which asyncio handles awkwardly).
 _DONE = object()
+
+# Token-coalescing thresholds. The LLM can emit 50-200 tokens/second.
+# Sending one SSE frame per token is pure overhead: ~30 bytes of framing,
+# a JSON encode, a thread-boundary crossing, and a network write — per
+# token. Batching tokens into ~40 frames/second (every 25ms) keeps the
+# perceived stream speed identical (the frontend already batches at 60fps
+# via rAF) but roughly 5x less CPU and syscall work on the backend.
+_TOKEN_FLUSH_MS = 25
+_TOKEN_FLUSH_CHARS = 48
 
 
 def _sse(event: str, data: dict) -> str:
@@ -55,18 +65,57 @@ class ChatStreamView(APIView):
         # --- the SYNCHRONOUS event producer -------------------------------
         # run_agent_stream calls Django ORM + LangGraph + Ollama; all of
         # those are synchronous, so the producer must stay sync too.
+        #
+        # Token events are coalesced into bursts (see _TOKEN_FLUSH_MS /
+        # _TOKEN_FLUSH_CHARS) to cut SSE overhead ~5x. Non-token events
+        # flush immediately so steps / tool_calls / approvals stay snappy.
         def _produce_events():
             try:
                 # Warm-up comment — some proxies won't send bytes until
                 # they see the first payload. SSE comment lines start with `:`.
                 yield ": ok\n\n"
                 yield _sse("open", {"conversation_id": conversation_id})
+
+                token_buf: list = []
+                last_flush = time.perf_counter()
+
+                def _flush_tokens():
+                    nonlocal token_buf, last_flush
+                    if token_buf:
+                        combined = "".join(token_buf)
+                        token_buf = []
+                        last_flush = time.perf_counter()
+                        return _sse("token", {"type": "token",
+                                              "content": combined})
+                    return None
+
                 for event in run_agent_stream(
                     user=request.user,
                     conversation_id=conversation_id,
                     message=message,
                 ):
-                    yield _sse(event["type"], event)
+                    if event["type"] == "token":
+                        token_buf.append(event.get("content", ""))
+                        now = time.perf_counter()
+                        time_up = (now - last_flush) * 1000 >= _TOKEN_FLUSH_MS
+                        size_up = sum(len(t) for t in token_buf) >= _TOKEN_FLUSH_CHARS
+                        if time_up or size_up:
+                            frame = _flush_tokens()
+                            if frame:
+                                yield frame
+                    else:
+                        # A non-token event is a milestone the UI needs
+                        # immediately — flush pending tokens first, then
+                        # send the event.
+                        frame = _flush_tokens()
+                        if frame:
+                            yield frame
+                        yield _sse(event["type"], event)
+
+                # Drain any trailing tokens before closing.
+                frame = _flush_tokens()
+                if frame:
+                    yield frame
                 yield _sse("close", {})
             except Exception as exc:
                 logger.exception("Agent stream failed")
