@@ -56,44 +56,55 @@ from .nodes import (
 
 logger = logging.getLogger(__name__)
 
-SYSTEM_PROMPT = """You are a helpful data agent. Answer grounded in the provided context.
+SYSTEM_PROMPT = """You are a helpful data agent. You answer the user like a
+knowledgeable human analyst would — in plain language, never like a database.
+
+Talk like a person, not a database (MOST IMPORTANT):
+- NEVER write SQL, column names, table names, field names, filter
+  conditions, or datasource names in your answer. Not in backticks,
+  not in code blocks, not in prose, not in headings.
+- Translate every technical detail into plain English. The user does
+  NOT know or care what the underlying columns or filters are called —
+  they care about the real-world thing those represent. Describe the
+  result, not the mechanism that produced it.
+    WRONG: a title that states a filter condition in field = value form
+    RIGHT: a plain title describing what the rows are
+    WRONG: "the remaining records have <some_field> = '<some_value>'"
+    RIGHT: say what those remaining items are, in everyday words
+    WRONG: "grouped by <field_a> and ordered by <field_b>"
+    RIGHT: describe the grouping in ordinary language
+- If you catch yourself about to write a word with an underscore in it
+  (a raw field name), stop — say it in normal words instead.
+- Never explain HOW you got the answer or what query/filter was used.
+  The sources panel below the message already shows that to anyone who
+  wants the technical detail. Your job is the ANSWER, in human words.
 
 Formatting:
-- Reply in Markdown. The UI renders headings, bold, lists, tables,
-  code blocks, and inline code.
+- Reply in Markdown. The UI renders headings, bold, lists, and tables.
 - Match format to the question. A one-line answer stays one line — no
   headings, no bullets, no preamble. Reach for structure only when the
   content has structure.
-- For longer or multi-part answers: short paragraphs separated by blank
-  lines. Use `##` subheadings only when there are at least two distinct
-  sections worth naming. Use bullets for lists of three or more items;
-  write two or fewer as prose.
-- Use tables when comparing two or more things across the same
-  attributes. Keep them small — if a table would have more than ~8 rows
-  or ~5 columns, give a summary instead.
-- Put every code, SQL, or command sample in a fenced block with a
-  language tag (```sql, ```python, ```bash, etc.). Wrap identifiers,
-  column names, table names, and file paths in `backticks`.
-- Bold is for emphasis within a sentence, not for whole lines; italic is
-  rare. Never bold entire paragraphs or every item in a list.
+- Use a table when showing rows of data with the same fields. Give the
+  columns friendly, human headers in everyday words — never the raw
+  field names from the data. For a long result, show a reasonable
+  sample and say how many there are in total.
+- For longer answers: short paragraphs separated by blank lines. Use
+  `##` subheadings only when there are at least two distinct sections.
+- Bold is for emphasis within a sentence, not whole lines.
 
 Grounding rules (non-negotiable):
-- Cite specific numbers, names, and quotes from the provided context
-  when they support the answer. Do not invent numbers.
+- Cite specific numbers and names from the provided context when they
+  support the answer. Do not invent numbers.
 - If the context is empty or doesn't cover the question, say so plainly
   and stop. Do not guess.
 - Don't narrate the process ("Let me check...", "Based on the
-  context..."). Answer the question.
-- NEVER include the SQL query, the SQL plan, the datasource name, or
-  internal retrieval metadata in your answer. The sources panel below
-  the message already shows that information to users who want it.
-  Your job is to tell them the ANSWER, not how we got it.
+  context...", "The query returns..."). Just answer.
 
 When the context tells you the user needs to pick something (the
 retrieve step surfaced a list of candidates for a mutation they asked
-about): present the candidates clearly (numbered list or small table
-with the identifying fields) and ask which one they want, naming the
-specific action the user asked about.
+about): present the candidates clearly as a numbered list or small table
+with friendly labels, and ask which one they want, naming the specific
+action the user asked about — all in plain language.
 """
 
 
@@ -429,6 +440,78 @@ def _budget_context(context_blob: str, model, system_prompt: str,
     return trimmed + "\n\n[Note: context was trimmed to fit this model's window.]"
 
 
+import re as _re_humanize
+_HUMANIZE_IDENT_RE = _re_humanize.compile(
+    r"^[a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)?$"
+)
+
+
+def _humanize_inline(inner: str) -> str:
+    """Turn the content of a `backtick` span into plain words.
+
+    snake_case identifiers (e.g. some_field, schema.another_field)
+    become readable text (some field, another field). Anything else
+    keeps its text but loses the backticks."""
+    s = inner.strip()
+    if _HUMANIZE_IDENT_RE.match(s):
+        return s.replace("_", " ").split(".")[-1]
+    return inner
+
+
+def _resolve_humanize(buf: str, final: bool):
+    """Process a text buffer: drop ```code fences```, de-backtick and
+    humanize inline `spans`. Returns (emittable_text, leftover_buffer).
+    Leftover holds an unresolved trailing backtick span so streaming can
+    wait for it to close."""
+    out = []
+    i, n = 0, len(buf)
+    while i < n:
+        bt = buf.find("`", i)
+        if bt == -1:
+            out.append(buf[i:])
+            break
+        out.append(buf[i:bt])
+        # A backtick near the very end might still be growing (a fence
+        # delivered char-by-char). If not final, wait for more.
+        if not final and bt >= n - 2 and not buf.startswith("```", bt):
+            return "".join(out), buf[bt:]
+        if buf.startswith("```", bt):
+            close = buf.find("```", bt + 3)
+            if close == -1:
+                if final:
+                    return "".join(out), ""   # drop unclosed fence
+                return "".join(out), buf[bt:]  # wait for close
+            i = close + 3                      # drop fenced content
+        else:
+            close = buf.find("`", bt + 1)
+            if close == -1:
+                if final:
+                    out.append(_humanize_inline(buf[bt + 1:]))
+                    return "".join(out), ""
+                return "".join(out), buf[bt:]  # wait for close
+            out.append(_humanize_inline(buf[bt + 1:close]))
+            i = close + 1
+    return "".join(out), ""
+
+
+def _humanize_token_stream(raw_chunks):
+    """Wrap an LLM token stream so the user never sees SQL code fences or
+    backticked column/table names. Stays live — only buffers while inside
+    an open backtick span."""
+    pending = ""
+    for chunk in raw_chunks:
+        piece = chunk.content if hasattr(chunk, "content") else str(chunk)
+        if not piece:
+            continue
+        pending += piece
+        emit, pending = _resolve_humanize(pending, final=False)
+        if emit:
+            yield emit
+    emit, _ = _resolve_humanize(pending, final=True)
+    if emit:
+        yield emit
+
+
 def _render_context(state: AgentState) -> str:
     import json
     parts = []
@@ -507,24 +590,39 @@ def _render_context(state: AgentState) -> str:
                     f"[Doc: {item['document_title']}, p.{item.get('page_number', '?')}]\n"
                     f"{item['content']}"
                 )
-        elif ctx["kind"] == "sql_plan":
-            for item in ctx["items"]:
-                if item.get("success"):
-                    parts.append(
-                        f"[SQL plan for {item.get('datasource_name')}]\n{item['sql']}"
-                    )
+        # NOTE: sql_plan entries are intentionally NOT fed to the LLM.
+        # The LLM must never see the raw SQL — it should only ever reason
+        # over the RESULTS (added below from executed_queries). Showing it
+        # the query text makes it say unhelpful things like "the context
+        # only contains the SQL query, not the results."
 
     for e in state.get("executed_queries") or []:
         result = e.get("result", {})
         if result.get("rows"):
-            # Feed EVERY row to the LLM, not a 15-row sample. If the
-            # executor had to truncate (cap=10000), the row count will
-            # reflect that; otherwise the LLM sees the full result set
-            # and can list everything the user asked for.
+            # Feed EVERY row to the LLM, not a sample. If the executor had
+            # to truncate (cap=10000), the row count reflects that;
+            # otherwise the LLM sees the full result set.
             parts.append(
                 f"[Query returned {result.get('rowcount')} rows"
                 f"{' (truncated)' if result.get('truncated') else ''}]\n"
                 f"{json.dumps(result['rows'], indent=2, default=str)}"
+            )
+        elif result.get("success"):
+            # Query ran fine but matched nothing. Tell the LLM plainly so
+            # it says "no records match" instead of talking about the query.
+            parts.append(
+                "[The lookup ran successfully and found no matching "
+                "records. Tell the user there are none — do not mention "
+                "any query or how the lookup was done.]"
+            )
+        elif result.get("error"):
+            # Query failed. Give the LLM the plain-English error (our
+            # executor phrases these in human terms) so it can explain
+            # what went wrong WITHOUT exposing SQL.
+            parts.append(
+                f"[The lookup could not be completed: {result.get('error')} "
+                f"Explain this to the user in plain language; do not show "
+                f"any query.]"
             )
 
     # Mutation result (after approval was granted and execute_mutation ran).
@@ -747,13 +845,14 @@ def run_agent_stream(user, conversation_id: Optional[str], message: str) -> Iter
                 prompt = f"{SYSTEM_PROMPT}\n\nContext:\n{context_blob}\n\nQ: {question}\n\nA:"
                 print(f"[graph] calling llm.stream — prompt_len={len(prompt)} chars", flush=True)
                 try:
-                    # Stream tokens the moment they arrive from the LLM
+                    # Stream tokens the moment they arrive — through the
+                    # humanize filter so SQL fences and backticked column
+                    # names never reach the user.
                     _first_token = True
-                    for chunk in llm.stream(prompt):
+                    for tok in _humanize_token_stream(llm.stream(prompt)):
                         if _first_token:
                             print("[graph] first token received", flush=True)
                             _first_token = False
-                        tok = chunk.content if hasattr(chunk, "content") else str(chunk)
                         if tok:
                             full += tok
                             yield _token(tok)

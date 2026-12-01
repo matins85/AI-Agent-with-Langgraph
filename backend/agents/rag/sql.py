@@ -342,10 +342,45 @@ def execute_sql(
         result.update(success=True, operation=op)
         return result
     except Exception as exc:
+        msg = str(exc)
+        # Specific recovery: the LLM asked for a column that doesn't
+        # exist on this table. Rather than fail the whole question,
+        # surface the missing column so the retrieve node can
+        # regenerate SQL without it.
+        missing_col = _extract_missing_column(msg)
+        if missing_col:
+            logger.info("SQL referenced missing column %r — signalling for retry",
+                        missing_col)
+            return {
+                "success": False,
+                "error": (
+                    f"The query referenced a column '{missing_col}' that "
+                    f"does not exist on this table. This can happen when "
+                    f"a table was created before some of our helper "
+                    f"columns were added."
+                ),
+                "sql": sql,
+                "operation": op,
+                "missing_column": missing_col,
+            }
         logger.exception("SQL execution failed")
-        return {"success": False, "error": str(exc)[:500], "operation": op}
+        return {"success": False, "error": msg[:500], "operation": op}
     finally:
         connector.close()
+
+
+# Postgres phrases "column \"<name>\" does not exist" in its error. We
+# pull the name out so the retrieve node can regenerate SQL without it.
+_MISSING_COL_RE = _re.compile(
+    r'column\s+"?([A-Za-z_][\w$]*)"?\s+does not exist', _re.IGNORECASE,
+)
+
+
+def _extract_missing_column(error_text: str) -> Optional[str]:
+    if not error_text:
+        return None
+    m = _MISSING_COL_RE.search(error_text)
+    return m.group(1) if m else None
 
 
 # ======================================================================
