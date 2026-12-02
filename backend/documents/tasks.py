@@ -131,8 +131,8 @@ def process_document(document_id: str):
             _extract_triples_for_document(doc, parent_chunks)
         except Exception as exc:
             logger.warning("Triple extraction failed for %s: %s", doc.title, exc)
-        logger.info("Processed %s → %d chunks ready", doc.title, len(chunks))
-        return {"chunks": len(chunks), "pages": page_count}
+        logger.info("Processed %s → %d chunks ready", doc.title, len(chunks_text))
+        return {"chunks": len(chunks_text), "pages": page_count}
 
     except Exception as exc:
         logger.exception("Failed to process %s", doc.title)

@@ -16,7 +16,7 @@ import json
 import logging
 from typing import Dict, List, Any
 
-from django.db import transaction, IntegrityError
+from django.db import transaction
 from django.utils import timezone
 
 from datasources.models import DataSource, SchemaTable, SchemaColumn
@@ -27,48 +27,37 @@ logger = logging.getLogger(__name__)
 
 def _upsert_schema_table(datasource: DataSource,
                          schema_name: str,
-                         table_name: str,
-                         max_attempts: int = 3) -> SchemaTable:
-    """Get-or-create a SchemaTable row in a way that survives races with
-    other workers (Celery beat + an admin-triggered sync, for example).
+                         table_name: str) -> SchemaTable:
+    """Get-or-create a SchemaTable row with a SINGLE INSERT ... ON CONFLICT
+    DO UPDATE statement.
 
-    Each attempt runs in its own transaction so an IntegrityError on one
-    attempt doesn't poison the caller's outer transaction. The common
-    case is one attempt; a race takes two.
+    Because Postgres resolves the conflict as part of the one statement,
+    a race between two sync workers produces NO duplicate-key error — not
+    in the app, and not even in the Postgres log. (The previous
+    SELECT-then-INSERT approach recovered from the race, but Postgres
+    still logged the failed INSERT, which looked alarming.)
+
+    bulk_create(update_conflicts=True) doesn't reliably return the row's
+    primary key on every backend, so we fetch the row afterward — a fast
+    indexed lookup on the unique constraint.
     """
-    for attempt in range(max_attempts):
-        try:
-            with transaction.atomic():
-                obj, _ = SchemaTable.objects.update_or_create(
-                    datasource=datasource,
-                    schema_name=schema_name,
-                    table_name=table_name,
-                    defaults={"last_synced": timezone.now()},
-                )
-                return obj
-        except IntegrityError:
-            # Another worker inserted this exact row between our SELECT
-            # and INSERT. Re-run the whole update_or_create — this time
-            # the SELECT will find it and we'll fall into the UPDATE path.
-            if attempt == max_attempts - 1:
-                # Last-resort fetch: if the row exists now, use it.
-                obj = SchemaTable.objects.filter(
-                    datasource=datasource,
-                    schema_name=schema_name,
-                    table_name=table_name,
-                ).first()
-                if obj is not None:
-                    SchemaTable.objects.filter(pk=obj.pk).update(
-                        last_synced=timezone.now()
-                    )
-                    obj.refresh_from_db()
-                    return obj
-                raise
-            logger.debug(
-                "Race on SchemaTable upsert for %s.%s — retrying",
-                schema_name, table_name,
-            )
-            continue
+    now = timezone.now()
+    SchemaTable.objects.bulk_create(
+        [SchemaTable(
+            datasource=datasource,
+            schema_name=schema_name,
+            table_name=table_name,
+            last_synced=now,
+        )],
+        update_conflicts=True,
+        unique_fields=["datasource", "schema_name", "table_name"],
+        update_fields=["last_synced"],
+    )
+    return SchemaTable.objects.get(
+        datasource=datasource,
+        schema_name=schema_name,
+        table_name=table_name,
+    )
 
 
 # ======================================================================

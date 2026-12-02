@@ -103,33 +103,25 @@ function MessageBubbleImpl({
       ))}
 
       {/* Response text.
-          While streaming we render as plain text with preserved whitespace —
-          running ReactMarkdown on an ever-growing string costs O(N²) and is
-          the single worst offender for perceived stream speed. The moment
-          the stream ends and `streaming` flips to false, we switch to the
-          full markdown renderer with code blocks, tables, etc. */}
+          We render full Markdown LIVE while streaming — headings, bold,
+          tables, lists and code all format as the tokens arrive, instead
+          of popping in only at the end. Incomplete syntax (a half-typed
+          **bold or an open ```fence) renders as literal characters until
+          it closes, exactly like ChatGPT/Claude. Performance is fine
+          because: (a) the backend batches tokens (~40 frames/sec), and
+          (b) the store coalesces updates with requestAnimationFrame, so
+          Markdown re-parses at most ~60x/sec on a few KB — well under a
+          frame's budget. The blinking cursor sits just after the text
+          while streaming. */}
       {(message.content || streaming) && (
-        streaming ? (
-          <div
-            className="md-body streaming-body"
-            style={{
-              marginBottom: attachments?.length ? 14 : 0,
-              whiteSpace: 'pre-wrap',
-              wordBreak: 'break-word',
-              fontSize: 15,
-              lineHeight: 1.6,
-            }}
-          >
-            {message.content}
-            <span className="streaming-cursor" aria-hidden>▋</span>
-          </div>
-        ) : (
-          <div className="md-body" style={{ marginBottom: attachments?.length ? 14 : 0 }}>
-            <ReactMarkdown remarkPlugins={[remarkGfm]} components={MARKDOWN_COMPONENTS}>
-              {message.content || ' '}
-            </ReactMarkdown>
-          </div>
-        )
+        <div
+          className={`md-body${streaming && message.content ? ' is-streaming' : ''}`}
+          style={{ marginBottom: attachments?.length ? 14 : 0 }}
+        >
+          <ReactMarkdown remarkPlugins={[remarkGfm]} components={MARKDOWN_COMPONENTS}>
+            {message.content || ' '}
+          </ReactMarkdown>
+        </div>
       )}
 
       {/* Pre-token skeleton — the agent has started work (steps are running)

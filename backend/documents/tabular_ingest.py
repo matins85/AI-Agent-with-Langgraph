@@ -69,12 +69,35 @@ def _read_with_smart_header(reader, **kwargs) -> pd.DataFrame:
     return df
 
 
+def _read_excel_best_sheet(path: str, engine: str) -> pd.DataFrame:
+    """Read an Excel file that may have several sheets. We load every
+    sheet and keep the one with the most data rows — the common case
+    where sheet 1 is a cover/summary/notes page and the real table is on
+    a later sheet would otherwise silently lose all the data. Logs how
+    many sheets were found so multi-sheet files are visible in the log."""
+    all_sheets = pd.read_excel(path, sheet_name=None, engine=engine, header=None)
+    if not all_sheets:
+        raise ValueError("Excel file has no sheets.")
+    if len(all_sheets) > 1:
+        logger.info("Excel has %d sheets (%s) — using the largest.",
+                    len(all_sheets), ", ".join(list(all_sheets)[:8]))
+    # Pick the sheet with the most non-empty rows.
+    best_name = max(
+        all_sheets,
+        key=lambda nm: all_sheets[nm].dropna(how="all").shape[0],
+    )
+    # Re-read that one sheet WITH smart header detection.
+    return _read_with_smart_header(
+        pd.read_excel, io=path, engine=engine, sheet_name=best_name,
+    )
+
+
 def _load_frame(path: str, mime: str) -> pd.DataFrame:
     suffix = Path(path).suffix.lower()
     if suffix in {".xlsx", ".xlsm"} or "spreadsheet" in (mime or ""):
-        return _read_with_smart_header(pd.read_excel, io=path, engine="openpyxl")
+        return _read_excel_best_sheet(path, engine="openpyxl")
     if suffix == ".xls":
-        return _read_with_smart_header(pd.read_excel, io=path, engine="xlrd")
+        return _read_excel_best_sheet(path, engine="xlrd")
     if suffix == ".csv" or "csv" in (mime or ""):
         return _read_with_smart_header(pd.read_csv, filepath_or_buffer=path)
     if suffix == ".tsv":
@@ -108,6 +131,70 @@ def is_tabular_candidate(path: str) -> bool:
         except Exception:
             return False
     return False
+
+
+def _compute_column_stats(df: pd.DataFrame, col: str) -> Dict[str, Any]:
+    """Per-column stats that make the SQL agent data-aware: how many
+    distinct values, how often it's null, example values, and the range
+    for numbers. Without this the agent knows a column EXISTS but has no
+    idea what's IN it — so it can't filter on real values."""
+    s = df[col]
+    n = len(s)
+    non_null = s.dropna()
+    stats: Dict[str, Any] = {
+        "null_count": int(n - len(non_null)),
+        "null_percentage": round((n - len(non_null)) / n * 100, 1) if n else 0.0,
+        "distinct_count": int(non_null.nunique()),
+    }
+    # Example values — the single most useful signal. Show up to 8 of the
+    # most common actual values so the model learns "lga_name contains
+    # 'Bebeji', 'Gezawa', ..." and can filter correctly.
+    try:
+        top = non_null.value_counts().head(8).index.tolist()
+        stats["sample_values"] = [_json_safe(v) for v in top]
+    except Exception:
+        pass
+    # Numeric range helps with "greater than", "between", "highest".
+    if pd.api.types.is_numeric_dtype(s) and len(non_null):
+        try:
+            stats["min"] = float(non_null.min())
+            stats["max"] = float(non_null.max())
+        except Exception:
+            pass
+    return stats
+
+
+def _json_safe(v: Any) -> Any:
+    """Convert a pandas/numpy cell to something JSON can hold. NaN/NaT in
+    a float column survive a .where(..., None) because a float column
+    can't store None — so we convert explicitly here. NaN in JSON would
+    crash Postgres' jsonb parser (the 'Token NaN is invalid' error)."""
+    if v is None:
+        return None
+    try:
+        if pd.isna(v):
+            return None
+    except (TypeError, ValueError):
+        pass
+    if isinstance(v, str):
+        return v[:80]
+    # Normalise numpy scalar types to native Python for clean JSON.
+    if hasattr(v, "item"):
+        try:
+            return v.item()
+        except Exception:
+            return str(v)
+    return v
+
+
+def _sample_rows(df: pd.DataFrame, limit: int = 5) -> List[Dict[str, Any]]:
+    """First few rows as plain dicts — shows the model the real shape of
+    the data so it writes correct queries instead of guessing."""
+    head = df.head(limit)
+    rows = []
+    for _, r in head.iterrows():
+        rows.append({c: _json_safe(v) for c, v in r.items()})
+    return rows
 
 
 def ingest_tabular(document) -> Dict[str, Any]:
@@ -163,9 +250,16 @@ def ingest_tabular(document) -> Dict[str, Any]:
         if batch:
             cur.executemany(insert_sql, batch)
 
+    # Compute data-awareness: sample rows + per-column stats. This is what
+    # lets the agent actually answer questions about the data's CONTENT,
+    # not just its column names.
+    sample_rows = _sample_rows(df)
+    col_stats = {c: _compute_column_stats(df, c) for c in df.columns}
+
     # Register the table with Schema Intelligence so the SQL agent
     # discovers it on its next relevant-tables scan.
-    _register_schema(document, table, original_cols, columns, len(df))
+    _register_schema(document, table, original_cols, columns, len(df),
+                     sample_rows=sample_rows, col_stats=col_stats)
 
     return {
         "schema": UPLOADS_SCHEMA,
@@ -177,7 +271,9 @@ def ingest_tabular(document) -> Dict[str, Any]:
 
 
 def _register_schema(document, table_name: str, original_cols: List[str],
-                     columns: List[Tuple[str, str]], row_count: int) -> None:
+                     columns: List[Tuple[str, str]], row_count: int,
+                     sample_rows: List[Dict[str, Any]] | None = None,
+                     col_stats: Dict[str, Dict[str, Any]] | None = None) -> None:
     """Create the SchemaTable + SchemaColumn rows the agent uses to
     find relevant tables. Points at the app's own Postgres via a
     special DataSource row that we create once and reuse."""
@@ -225,9 +321,13 @@ def _register_schema(document, table_name: str, original_cols: List[str],
             f"{', '.join(original_cols[:10])}"
             + (" …" if len(original_cols) > 10 else "")
         ),
+        # Store sample rows in intelligence so the SQL prompt can show the
+        # model what the data actually looks like.
+        intelligence={"sample_rows": sample_rows or []},
         row_count=row_count,
         last_synced=timezone.now(),
     )
+    col_stats = col_stats or {}
     for (sql_name, pg_type), original in zip(columns, original_cols):
         SchemaColumn.objects.create(
             table=tbl,
@@ -235,4 +335,7 @@ def _register_schema(document, table_name: str, original_cols: List[str],
             data_type=pg_type,
             description=f"Original header: \"{original}\"",
             is_nullable=True,
+            # Per-column stats (sample values, distinct count, range) so
+            # the agent knows what values live in each column.
+            statistics=col_stats.get(sql_name, {}),
         )
