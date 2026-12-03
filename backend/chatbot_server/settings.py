@@ -407,8 +407,29 @@ AGENT_RESPONSE_SCORE_RETRY = 0.40
 AGENT_REFORMULATION_CONFIDENCE_THRESHOLD = 0.60
 AGENT_SEMANTIC_CACHE_SIMILARITY = 0.95  # how close before we reuse a cached answer
 
+# Which LLM role writes the table/column descriptions during schema
+# enrichment. Enrichment runs as a background Celery task (nobody is
+# waiting) and only once per table, so a cheaper role is reasonable here.
+#   - "reasoning"  → richest descriptions (best quality, uses the smart model)
+#   - "routing"    → faster/cheaper, descriptions are shallower
+# Change it with AGENT_ENRICHMENT_ROLE in .env; no code change needed.
+AGENT_ENRICHMENT_ROLE = os.environ.get("AGENT_ENRICHMENT_ROLE", "vision")
+
+# Hard timeout (seconds) for the routing LLM call. Routing runs on every
+# question; if the ROUTING model is briefly busy (e.g. a background
+# enrichment job on the same local model), we don't want the question to
+# hang. On timeout the agent falls back to treating it as a data question.
+AGENT_ROUTING_TIMEOUT_S = _env_int("AGENT_ROUTING_TIMEOUT_S", 20)
+
 # Mutation safety
 AGENT_REQUIRE_APPROVAL_FOR_MUTATIONS = _env_bool("AGENT_REQUIRE_APPROVAL_FOR_MUTATIONS", True)
 AGENT_MAX_ROWS_WITHOUT_EXPLICIT_CONFIRM = _env_int("AGENT_MAX_ROWS_WITHOUT_EXPLICIT_CONFIRM", 100)
 
 
+
+# Extra LLM passes after the answer streams. Off = faster replies.
+AGENT_VALIDATE_RESPONSES = os.environ.get("AGENT_VALIDATE_RESPONSES", "0") == "1"
+AGENT_AGENTIC_RETRY = os.environ.get("AGENT_AGENTIC_RETRY", "0") == "1"
+AGENT_ENRICHMENT_TIMEOUT_S = int(os.environ.get("AGENT_ENRICHMENT_TIMEOUT_S", "180"))
+AGENT_ENRICHMENT_COL_BATCH = int(os.environ.get("AGENT_ENRICHMENT_COL_BATCH", "40"))
+AGENT_ENRICHMENT_PAUSE_S = float(os.environ.get("AGENT_ENRICHMENT_PAUSE_S", "1"))

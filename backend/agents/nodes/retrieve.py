@@ -70,6 +70,38 @@ def _run_sql_with_recovery(
             item["tables_used"] = fresh.get("tables_used", [])
             result = execute_sql(item["datasource_id"], fresh["sql"], limit=10000)
 
+    # General repair: the query errored or found nothing. Give the SQL
+    # model one chance to correct itself using what actually happened.
+    feedback = ""
+    if not result.get("success"):
+        feedback = (f"Query:\n{item['sql']}\nDatabase error: "
+                    f"{str(result.get('error') or '')[:400]}")
+    elif (result.get("rowcount") or 0) == 0:
+        feedback = (f"Query:\n{item['sql']}\nIt ran but returned 0 rows. "
+                    "A filter value probably doesn't match how the data is "
+                    "written, or the wrong column/table was used.")
+    if feedback:
+        fresh = generate_sql(
+            question,
+            datasource_ids=[item["datasource_id"]],
+            mode="read",
+            feedback=feedback,
+        )
+        if fresh.get("success") and fresh["sql"].strip() != item["sql"].strip():
+            retry = execute_sql(item["datasource_id"], fresh["sql"], limit=10000)
+            emit_tool_call(
+                s, "sql_self_correct",
+                {"reason": "error" if not result.get("success") else "no_rows"},
+                {"new_sql": fresh["sql"], "rowcount": retry.get("rowcount")},
+            )
+            # Keep the retry if it worked; a successful 0-row answer is
+            # still better than an error.
+            if retry.get("success") and (
+                    (retry.get("rowcount") or 0) > 0 or not result.get("success")):
+                item["sql"] = fresh["sql"]
+                item["tables_used"] = fresh.get("tables_used", [])
+                result = retry
+
     return result
 
 
@@ -84,7 +116,21 @@ def retrieve(state: Dict[str, Any]) -> Dict[str, Any]:
         executed: list = []
         for ctx in plan.get("contexts", []):
             if ctx["kind"] == "sql_plan":
-                for item in ctx["items"]:
+                for idx, item in enumerate(ctx["items"]):
+                    if (not item.get("success") and not item.get("no_query_needed")
+                            and item.get("error")):
+                        # Writing the query itself failed: one retry with the reason.
+                        again = generate_sql(
+                            question, mode="read",
+                            feedback=f"Problem: {str(item.get('error'))[:300]}"
+                                     + (f"\nYour reply was: {item.get('raw', '')[:300]}"
+                                        if item.get("raw") else ""),
+                        )
+                        emit_tool_call(s, "sql_regenerate_after_failure",
+                                       {"error": str(item.get("error"))[:200]},
+                                       {"success": again.get("success")})
+                        if again.get("success"):
+                            ctx["items"][idx] = item = again
                     if item.get("success") and item.get("operation") == "select":
                         # High safety ceiling. The LLM that wrote the SQL
                         # decides whether to use LIMIT based on the user's

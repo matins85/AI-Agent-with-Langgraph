@@ -206,7 +206,7 @@ def _plan_sql(
                 question,
                 datasource_ids=datasource_ids,
                 mode="read",
-                hint_tables=[t.get("name") for t in relevant_tables if t.get("name")],
+                tables=relevant_tables,
             )
         except TypeError:
             return generate_sql(question, datasource_ids=datasource_ids, mode="read")
@@ -241,7 +241,7 @@ def hybrid_retrieve(
     if has_ds:
         try:
             relevant_tables = find_relevant_tables(
-                question, datasource_ids=datasource_ids, limit=3
+                question, datasource_ids=datasource_ids, limit=5
             ) or []
         except Exception as e:
             print(f"[hybrid WARN] find_relevant_tables failed: {e}", flush=True)

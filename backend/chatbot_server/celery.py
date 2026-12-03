@@ -65,15 +65,15 @@ app.conf.beat_schedule = {
     # this is just the safety-net periodic refresh.
     "sync-datasource-schemas": {
         "task": "datasources.tasks.sync_all_schemas",
-        # "schedule": crontab(hour="*/6", minute=0),
-        'schedule': 20.0,  # Every 10 seconds
+        "schedule": crontab(hour="*/6", minute=0),
+        # 'schedule': 20.0,  # Every 10 seconds
     },
 
     # Deeper statistical profiling nightly — expensive, so off-hours.
     "profile-datasource-stats": {
         "task": "datasources.tasks.profile_all_datasources",
-        # "schedule": crontab(hour=2, minute=30),
-        'schedule': 20.0,  # Every 10 seconds
+        "schedule": crontab(hour=2, minute=30),
+        # 'schedule': 20.0,  # Every 10 seconds
     },
 
     # Purge stale semantic cache entries daily
@@ -91,8 +91,8 @@ app.conf.beat_schedule = {
     # Health check on Ollama + cloud LLMs every 5 minutes
     "llm-health-check": {
         "task": "llm_models.tasks.check_llm_health",
-        # "schedule": 300.0,
-        'schedule': 10.0,  # Every 10 seconds
+        "schedule": 300.0,
+        # 'schedule': 20.0,  # Every 10 seconds
     },
 }
 

@@ -186,9 +186,15 @@ def generate_sql(
     mode: str = "read",
     hint_tables: Optional[List[str]] = None,
     exhaustive: bool = False,
+    tables: Optional[List[Dict[str, Any]]] = None,
+    feedback: str = "",
 ) -> Dict[str, Any]:
-    """Produce a SQL query for the question, grounded in Schema Intelligence."""
-    tables = find_relevant_tables(question, datasource_ids=datasource_ids, limit=5)
+    """Produce a SQL query for the question, grounded in Schema Intelligence.
+
+    `tables`: already-matched tables (skips a second search).
+    `feedback`: what went wrong with the previous attempt, for a retry."""
+    if not tables:
+        tables = find_relevant_tables(question, datasource_ids=datasource_ids, limit=5)
     if not tables:
         return {
             "success": False,
@@ -209,6 +215,14 @@ def generate_sql(
     examples = _find_similar_learned_queries(question, datasource.id)
     prompt = _build_sql_prompt(
         question, datasource, schema_context, mode, exhaustive, examples)
+    if feedback:
+        prompt += (
+            "\nYour previous attempt did not work:\n"
+            f"{feedback}\n"
+            "Write a corrected query. Check every column name against the "
+            "schema and every literal value against the listed values/samples "
+            "(match spelling and case, or compare case-insensitively).\n"
+        )
 
     from agents.llm_factory import get_llm_for_role
     from llm_models.models import LLMRole
@@ -417,8 +431,13 @@ def _render_schema_context(tables: List[Dict[str, Any]]) -> str:
                 hints.append(f"null={stats['null_percentage']:.0f}%")
             if stats.get("min") is not None and stats.get("max") is not None:
                 hints.append(f"range=[{stats['min']}..{stats['max']}]")
-            if stats.get("sample_values"):
-                sv = ", ".join(repr(v) for v in list(stats["sample_values"])[:5])
+            dist = stats.get("distribution") or {}
+            if dist:
+                # Few possible values: list them all so filters use real values.
+                dv = ", ".join(repr(k) for k in list(dist.keys())[:20])
+                hints.append(f"values=[{dv}]")
+            elif stats.get("sample_values"):
+                sv = ", ".join(repr(v) for v in list(stats["sample_values"])[:8])
                 hints.append(f"samples=[{sv}]")
             if hints:
                 lines.append(f"        # stats: {'; '.join(hints)}")

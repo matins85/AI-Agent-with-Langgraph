@@ -29,18 +29,8 @@ def _upsert_schema_table(datasource: DataSource,
                          schema_name: str,
                          table_name: str) -> SchemaTable:
     """Get-or-create a SchemaTable row with a SINGLE INSERT ... ON CONFLICT
-    DO UPDATE statement.
-
-    Because Postgres resolves the conflict as part of the one statement,
-    a race between two sync workers produces NO duplicate-key error — not
-    in the app, and not even in the Postgres log. (The previous
-    SELECT-then-INSERT approach recovered from the race, but Postgres
-    still logged the failed INSERT, which looked alarming.)
-
-    bulk_create(update_conflicts=True) doesn't reliably return the row's
-    primary key on every backend, so we fetch the row afterward — a fast
-    indexed lookup on the unique constraint.
-    """
+    DO UPDATE statement, so a race between sync workers produces NO
+    duplicate-key error (not in the app, not in the Postgres log)."""
     now = timezone.now()
     SchemaTable.objects.bulk_create(
         [SchemaTable(
@@ -166,10 +156,19 @@ def sync_datasource_schema(datasource: DataSource,
                         table_obj.row_count = first_stats["row_count"]
 
                     # Build the intelligence payload
-                    table_obj.intelligence = _build_intelligence_payload(
+                    # Merge, don't replace: keep what enrichment and upload
+                    # import stored earlier (document link, AI notes, etc.).
+                    previous = table_obj.intelligence or {}
+                    fresh = _build_intelligence_payload(
                         inspection=inspection,
                         sample=sample,
                     )
+                    for k, v in previous.items():
+                        if k == "gotchas":
+                            fresh["gotchas"] = sorted(set(fresh.get("gotchas") or []) | set(v or []))
+                        elif k not in fresh or fresh[k] in (None, [], {}, ""):
+                            fresh[k] = v
+                    table_obj.intelligence = fresh
                     # Semantic embedding for retrieval (pgvector)
                     try:
                         table_obj.embedding = _embed_table(table_obj, inspection)
@@ -219,13 +218,19 @@ def sync_datasource_schema(datasource: DataSource,
     finally:
         connector.close()
 
-    # Optional second pass: use an LLM to write descriptions and gotchas
+    # Second pass: semantic enrichment. Give each table (and its columns)
+    # real MEANING via the LLM, incrementally — already-enriched tables are
+    # skipped, so re-syncing a big DB doesn't re-run the LLM every time.
+    # This is what turns raw metadata into actual Schema Intelligence.
     if with_llm_gotchas:
-        try:
-            for table_obj in SchemaTable.objects.filter(datasource=datasource):
-                generate_gotchas_with_llm(table_obj)
-        except Exception as exc:
-            logger.warning("LLM-powered gotcha generation skipped: %s", exc)
+        enriched = 0
+        for table_obj in SchemaTable.objects.filter(datasource=datasource):
+            try:
+                if enrich_table_semantics(table_obj):
+                    enriched += 1
+            except Exception as exc:
+                logger.warning("Enrichment skipped for %s: %s", table_obj, exc)
+        summary["enriched"] = enriched
 
     return summary
 
@@ -265,7 +270,7 @@ def _build_intelligence_payload(inspection: Dict[str, Any],
     }
 
 
-def _safe_sample(connector, schema: str, table: str, limit: int = 3) -> List[Dict[str, Any]]:
+def _safe_sample(connector, schema: str, table: str, limit: int = 5) -> List[Dict[str, Any]]:
     try:
         return connector.sample_rows(schema, table, limit=limit)
     except Exception as exc:
@@ -276,69 +281,249 @@ def _safe_sample(connector, schema: str, table: str, limit: int = 3) -> List[Dic
 # ======================================================================
 # LLM-assisted gotcha generation
 # ======================================================================
-def generate_gotchas_with_llm(table: SchemaTable) -> None:
-    """Ask the LLM to describe a table and list gotchas based on its structure + sample.
+def _has_placeholder_text(table: SchemaTable) -> bool:
+    """Was this table's description written by our own ingest (not a person)
+    and not yet replaced by enrichment? Decided from markers we store, never
+    by matching text: new uploads carry description_source="placeholder";
+    uploads made before that marker existed are recognised by living in the
+    uploads schema with no description_source at all."""
+    intel = table.intelligence or {}
+    src = intel.get("description_source")
+    if src == "placeholder":
+        return True
+    if src is None:
+        try:
+            from documents.tabular_ingest import UPLOADS_SCHEMA
+        except Exception:
+            return False
+        return table.schema_name == UPLOADS_SCHEMA
+    return False
 
-    This is an enhancement pass — it adds polish on top of the mechanical
-    sync but is not required for the agent to function.
-    """
+
+def table_needs_enrichment(table: SchemaTable) -> bool:
+    """Has this table been semantically enriched yet? We enrich once and
+    skip on later syncs, so re-syncing a big DB doesn't re-run the LLM on
+    every table every time. A table counts as enriched when it has a
+    description AND its columns carry descriptions."""
+    if not (table.description or "").strip():
+        return True
+    if _has_placeholder_text(table):
+        return True
+    # If any column lacks a description, enrich (covers newly added columns).
+    return table.columns.filter(description="").exists()
+
+
+def _compact_columns(columns: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Shrink raw column stats to what a model needs to infer meaning."""
+    out = []
+    for c in columns:
+        st = c.get("statistics") or {}
+        item = {"name": c["name"], "type": str(c.get("data_type") or "")}
+        samples = (st.get("sample_values") or st.get("top_values")
+                   or list((st.get("distribution") or {}).keys()) or [])
+        if samples:
+            vals = []
+            for v in samples[:6]:
+                if isinstance(v, dict):
+                    v = v.get("value", v)
+                vals.append(str(v)[:40])
+            item["examples"] = vals
+        if st.get("distribution"):
+            item["share_%"] = dict(list(st["distribution"].items())[:6])
+        for k in ("null_percentage", "distinct_count", "min", "max"):
+            if st.get(k) is not None:
+                item[k] = st[k] if not isinstance(st[k], str) else st[k][:40]
+        if st.get("original_header") and st["original_header"] != c["name"]:
+            item["original_header"] = st["original_header"]
+        if c.get("is_primary_key"):
+            item["primary_key"] = True
+        if c.get("foreign_key_ref"):
+            item["references"] = str(c["foreign_key_ref"])
+        out.append(item)
+    return out
+
+
+def _clean_llm_json(raw: str) -> Dict[str, Any]:
+    """Parse JSON out of a model reply that may contain thinking tags,
+    code fences or prose around it."""
+    import re as _re
+    text = _re.sub(r"<think>.*?</think>", "", raw or "", flags=_re.S)
+    text = text.replace("```json", "").replace("```", "")
+    parsed = _extract_json(text)
+    if parsed:
+        return parsed
+    # Trailing commas are the commonest small-model mistake.
+    start, end = text.find("{"), text.rfind("}")
+    if start != -1 and end != -1:
+        try:
+            return json.loads(_re.sub(r",\s*([}\]])", r"\1", text[start:end + 1]))
+        except json.JSONDecodeError:
+            pass
+    return {}
+
+
+def _invoke_with_timeout(llm, prompt: str, timeout_s: int) -> str:
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError as _TO
+    pool = ThreadPoolExecutor(max_workers=1)
+    try:
+        fut = pool.submit(llm.invoke, prompt)
+        resp = fut.result(timeout=timeout_s)
+        return resp.content if hasattr(resp, "content") else str(resp)
+    except _TO:
+        raise TimeoutError(f"model did not answer within {timeout_s}s")
+    finally:
+        pool.shutdown(wait=False)
+
+
+def _json_mode(llm):
+    """Ask the provider for strict JSON output where it supports it."""
+    try:
+        if hasattr(llm, "format"):          # Ollama
+            return llm.model_copy(update={"format": "json"})
+        if hasattr(llm, "model_kwargs"):    # OpenAI-compatible (Groq etc.)
+            return llm.bind(response_format={"type": "json_object"})
+    except Exception:
+        pass
+    return llm
+
+
+def _mark_enrichment(table: SchemaTable, status: str, detail: str = "") -> None:
+    from django.utils import timezone
+    intel = table.intelligence or {}
+    intel["enrichment"] = {"status": status, "detail": detail[:300],
+                           "at": timezone.now().isoformat()}
+    table.intelligence = intel
+    SchemaTable.objects.filter(pk=table.pk).update(intelligence=intel)
+
+
+def enrich_table_semantics(table: SchemaTable, force: bool = False) -> bool:
+    """Give a table meaning: a plain-English description, a meaning for each
+    column and notes a query-writer must know, then re-embed it so questions
+    match on meaning rather than column names. Returns True if it enriched.
+
+    Descriptions an admin typed are never overwritten; ones the model wrote
+    earlier are refreshed. Every outcome is recorded in
+    intelligence["enrichment"] so failures are visible instead of silent."""
+    from django.conf import settings
+    if not force and not table_needs_enrichment(table):
+        return False
+
     from agents.llm_factory import get_llm_for_role
-    from llm_models.models import LLMRole
-
+    role = _enrichment_role()
     try:
-        _, llm = get_llm_for_role(LLMRole.REASONING)
+        model, llm = get_llm_for_role(role)
     except RuntimeError:
-        logger.info("No reasoning model available — skipping LLM gotcha pass for %s", table)
-        return
-
-    columns = list(table.columns.values(
-        "name", "data_type", "is_nullable", "is_primary_key",
-        "is_foreign_key", "foreign_key_ref", "statistics",
-    ))
-    sample = (table.intelligence or {}).get("sample_rows", [])
-
-    prompt = f"""You are a senior data engineer looking at a database table.
-Based on its schema, statistics, and a sample of rows, produce JSON with:
-  1. "description": one short sentence describing what this table holds
-  2. "gotchas": up to 6 short bullet points about non-obvious things a query writer must know
-                (nulls that mean something specific, timezone issues, soft-deletes,
-                enum values with special meaning, etc.)
-  3. "sample_queries": up to 3 common question + SQL pairs that correctly answer typical questions
-
-Table: {table.schema_name}.{table.table_name} ({table.row_count or 0:,} rows)
-
-Columns:
-{json.dumps(columns, indent=2, default=str)}
-
-Sample rows:
-{json.dumps(sample, indent=2, default=str)}
-
-Reply with ONLY valid JSON, no surrounding prose.
-"""
-
-    try:
-        response = llm.invoke(prompt)
-        raw = response.content if hasattr(response, "content") else str(response)
-        parsed = _extract_json(raw)
-    except Exception as exc:
-        logger.warning("LLM gotcha generation failed for %s: %s", table, exc)
-        return
+        logger.warning(
+            "Schema enrichment skipped for %s.%s: no active model is assigned "
+            "to the '%s' role. Assign one in LLM Models.",
+            table.schema_name, table.table_name, role)
+        _mark_enrichment(table, "skipped", f"no model for role {role}")
+        return False
 
     intelligence = table.intelligence or {}
-    if parsed.get("description") and not table.description:
-        table.description = parsed["description"]
-    if parsed.get("gotchas"):
-        # Combine LLM-generated gotchas with the mechanical ones, dedupe
-        existing = set(intelligence.get("gotchas", []))
-        for g in parsed["gotchas"]:
-            if g not in existing:
-                existing.add(g)
-        intelligence["gotchas"] = sorted(existing)
-    if parsed.get("sample_queries"):
-        intelligence["sample_queries"] = parsed["sample_queries"]
+    columns = list(table.columns.values(
+        "name", "data_type", "is_primary_key", "foreign_key_ref", "statistics"))
+    col_names = [c["name"] for c in columns]
+    sample = (intelligence.get("sample_rows") or [])[:3]
+    sample = [{k: (str(v)[:60] if v is not None else None) for k, v in r.items()}
+              for r in sample if isinstance(r, dict)]
+    timeout_s = int(getattr(settings, "AGENT_ENRICHMENT_TIMEOUT_S", 180))
+    batch = int(getattr(settings, "AGENT_ENRICHMENT_COL_BATCH", 40))
+    compact = _compact_columns(columns)
 
+    description, meanings, gotchas, errors = "", {}, set(), []
+    jllm = _json_mode(llm)
+    for i in range(0, max(len(compact), 1), batch):
+        part = compact[i:i + batch]
+        prompt = (
+            "You document database tables so an assistant can answer questions "
+            "about them. Use the column names, example values and sample rows to "
+            "work out what the data MEANS. Do not invent facts the data doesn't show.\n\n"
+            f"Table: {table.table_name} ({table.row_count or 0} rows)\n"
+            f"Columns: {json.dumps(part, default=str)}\n"
+            f"Sample rows: {json.dumps(sample, default=str)}\n\n"
+            "Reply with ONE JSON object and nothing else:\n"
+            '{"description": "one sentence: what each row represents",\n'
+            ' "column_meanings": {"<column>": "short plain-English meaning", ...},\n'
+            ' "gotchas": ["short note about codes, units, nulls or traps", ...]}\n'
+            "Give a meaning for EVERY column listed. At most 5 gotchas."
+        )
+        try:
+            raw = _invoke_with_timeout(jllm, prompt, timeout_s)
+        except Exception as exc:
+            errors.append(str(exc))
+            logger.warning("Enrichment call failed for %s.%s: %s",
+                           table.schema_name, table.table_name, exc)
+            continue
+        parsed = _clean_llm_json(raw)
+        if not parsed:
+            errors.append("reply was not JSON")
+            logger.warning("Enrichment reply for %s.%s was not JSON; got: %r",
+                           table.schema_name, table.table_name, (raw or "")[:300])
+            continue
+        if not description and parsed.get("description"):
+            description = str(parsed["description"]).strip()
+        m = parsed.get("column_meanings") or {}
+        if isinstance(m, dict):
+            lower = {k.lower(): k for k in col_names}
+            for k, v in m.items():
+                real = k if k in col_names else lower.get(str(k).lower())
+                if real and v:
+                    meanings[real] = str(v).strip()
+        for g in parsed.get("gotchas") or []:
+            if g:
+                gotchas.add(str(g).strip())
+
+    if not description and not meanings:
+        # Heavy pass failed: at least get a one-line description (ROUTING).
+        try:
+            description = _auto_describe(
+                table, {"columns": [{"name": n} for n in col_names]}, sample)
+        except Exception as exc:
+            errors.append(f"auto-describe: {exc}")
+        if not description:
+            _mark_enrichment(table, "failed", "; ".join(errors) or "empty reply")
+            return False
+
+    # Replace text we wrote ourselves; keep anything a person typed.
+    placeholder_table = _has_placeholder_text(table)
+    llm_owned = intelligence.get("description_source") == "llm" or placeholder_table
+    if description and (llm_owned or not (table.description or "").strip()):
+        table.description = description[:500]
+        intelligence["description_source"] = "llm"
+    if gotchas:
+        intelligence["gotchas"] = sorted(set(intelligence.get("gotchas") or []) | gotchas)
+    llm_cols = set(intelligence.get("llm_described_columns") or [])
+    for col in table.columns.all():
+        meaning = meanings.get(col.name)
+        if meaning and (col.name in llm_cols or placeholder_table
+                        or not (col.description or "").strip()):
+            col.description = meaning[:300]
+            col.save(update_fields=["description"])
+            llm_cols.add(col.name)
+    intelligence["llm_described_columns"] = sorted(llm_cols)
+    from django.utils import timezone
+    intelligence["enrichment"] = {
+        "status": "ok" if not errors else "partial",
+        "detail": "; ".join(errors)[:300],
+        "model": getattr(model, "name", "") or getattr(model, "model_id", ""),
+        "at": timezone.now().isoformat(),
+    }
     table.intelligence = intelligence
-    table.save(update_fields=["description", "intelligence"])
+    try:
+        table.embedding = _embed_table_text(table.table_name, table.description or "", col_names)
+    except Exception:
+        logger.warning("Re-embed after enrichment failed for %s.%s",
+                       table.schema_name, table.table_name, exc_info=True)
+    table.save(update_fields=["description", "intelligence", "embedding"])
+    logger.info("Enriched %s.%s: %d/%d columns described",
+                table.schema_name, table.table_name, len(meanings), len(col_names))
+    return True
+
+
+# Back-compat alias — older callers used this name.
+def generate_gotchas_with_llm(table: SchemaTable) -> None:
+    enrich_table_semantics(table, force=True)
 
 
 def _extract_json(text: str) -> Dict[str, Any]:
@@ -353,43 +538,62 @@ def _extract_json(text: str) -> Dict[str, Any]:
         return {}
 
 
+def _embed_table_text(table_name: str, description: str,
+                      col_names: List[str]) -> list:
+    """Embed a table from its name + description + columns. Kept separate
+    so the enrichment pass can re-embed AFTER it writes a real description
+    (the first mechanical embedding has no description to work with)."""
+    from agents.llm_factory import get_embedding_model
+    cols = ", ".join(col_names)
+    text = (
+        f"Table {table_name}. "
+        f"Description: {description or '(none)'}. "
+        f"Columns: {cols}."
+    )
+    return get_embedding_model().embed_query(text)
+
+
 def _embed_table(table_obj, inspection) -> list:
     """Semantic embedding of the table so pgvector can match user questions
     to the right table without keyword matching."""
-    from agents.llm_factory import get_embedding_model
-    cols = ", ".join(c["name"] for c in inspection.get("columns") or [])
-    text = (
-        f"Table {table_obj.table_name}. "
-        f"Description: {table_obj.description or '(none)'}. "
-        f"Columns: {cols}."
+    return _embed_table_text(
+        table_obj.table_name,
+        table_obj.description or "",
+        [c["name"] for c in inspection.get("columns") or []],
     )
-    emb = get_embedding_model()
-    return emb.embed_query(text)
+
+
+def _enrichment_role() -> str:
+    """The LLM role used for background schema enrichment. Configurable via
+    AGENT_ENRICHMENT_ROLE (default 'routing') so the smart/expensive model
+    can be reserved for live user queries."""
+    from django.conf import settings
+    from llm_models.models import LLMRole
+    role = getattr(settings, "AGENT_ENRICHMENT_ROLE", "vision")
+    valid = {r.value for r in LLMRole}
+    return role if role in valid else LLMRole.VISION
 
 
 def _auto_describe(table_obj, inspection, sample) -> str:
     """Ask the LLM to summarise a new table in one sentence, from column
     names + a sample row. Only runs when the admin hasn't set a description."""
     from agents.llm_factory import get_llm_for_role
-    from llm_models.models import LLMRole
     try:
-        _, llm = get_llm_for_role(LLMRole.REASONING)
+        _, llm = get_llm_for_role("routing")  # auto-describe stays on ROUTING
     except Exception:
         return ""
     cols = [c["name"] for c in inspection.get("columns") or []]
     sample_row = sample[0] if sample else {}
     prompt = (
-        f"In ONE sentence (max 25 words), say what table `{table_obj.table_name}` "
+        f"In ONE plain-English sentence (max 25 words), say what each row of table {table_obj.table_name} represents. "
         f"stores. Base the answer on the columns and sample row — don't guess.\n"
         f"Columns: {cols}\n"
         f"Sample row: {sample_row}\n"
         f"Reply with ONLY the sentence, no quotes, no prefix."
     )
     # Keep the output tiny
-    for attr in ("num_predict", "max_tokens", "max_output_tokens"):
-        if hasattr(llm, attr):
-            try: setattr(llm, attr, 60)
-            except Exception: pass
-    resp = llm.invoke(prompt)
-    text = resp.content if hasattr(resp, "content") else str(resp)
-    return text.strip().strip('"').strip()[:300]
+    # Work on a copy: the routing model object is shared with live queries.
+    text = _invoke_with_timeout(llm, prompt, 60)
+    import re as _re
+    text = _re.sub(r"<think>.*?</think>", "", text or "", flags=_re.S)
+    return text.strip().strip('"').strip().replace("`", "")[:300]

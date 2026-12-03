@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import time
 import logging
+from django.conf import settings
 from typing import Iterator, TypedDict, Optional, List, Dict, Any
 
 from django.utils import timezone
@@ -902,7 +903,8 @@ def run_agent_stream(user, conversation_id: Optional[str], message: str) -> Iter
         # --------------------------------------------------------------
         # Phase 3 — tail (validator conditional, guardrails, memory)
         # --------------------------------------------------------------
-        if _should_validate(state):
+        _validate_on = getattr(settings, "AGENT_VALIDATE_RESPONSES", False)
+        if _validate_on and _should_validate(state):
             response_validator(state)
             for ev in _drain():
                 yield ev
@@ -921,7 +923,8 @@ def run_agent_stream(user, conversation_id: Optional[str], message: str) -> Iter
         # drives the decision; no hardcoded cutoff.
         try:
             from agents.rag.advanced import should_retry, compress
-            if not state.get("_retried") and should_retry(state.get("scores") or {}):
+            if (getattr(settings, "AGENT_AGENTIC_RETRY", False) and _validate_on
+                    and not state.get("_retried") and should_retry(state.get("scores") or {})):
                 state["_retried"] = True
                 # Compress existing context to highlight relevant sentences,
                 # then re-generate the answer. We don't re-retrieve — the
@@ -956,7 +959,17 @@ def run_agent_stream(user, conversation_id: Optional[str], message: str) -> Iter
         # Cache high-confidence answers.
         try:
             tier = (state.get("scores") or {}).get("tier")
-            if tier == "pass" and state.get("response"):
+            # Without the checker, only cache when the answer is backed by
+            # actual data: a query that returned rows, or found passages.
+            _rows = any((q.get("result") or {}).get("success")
+                        and ((q.get("result") or {}).get("rowcount") or 0) > 0
+                        for q in (state.get("executed_queries") or []))
+            _docs = any(c.get("kind") == "documents" and c.get("items")
+                        for c in (state.get("retrieved_context") or []))
+            _ok_unvalidated = ((not _validate_on) and not state.get("error")
+                               and (_rows or _docs)
+                               and len(state.get("response") or "") > 20)
+            if (tier == "pass" or _ok_unvalidated) and state.get("response"):
                 from agents.rag.advanced import cache_save
                 cache_save(
                     question=message,

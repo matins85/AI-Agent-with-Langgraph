@@ -454,7 +454,9 @@ def rerank_ce(question: str, chunks: List[Dict[str, Any]],
         return chunks
     ce = _get_cross_encoder()
     if ce is None:
-        return rerank(question, chunks, top_k=top_k)
+        # No cross-encoder: keep the vector-similarity order. An LLM rerank
+        # here would add a whole extra model call to every question.
+        return chunks[:top_k] if top_k else chunks
     try:
         pairs = [[question, (c.get("content") or "")[:2000]] for c in chunks]
         scores = ce.predict(pairs)
@@ -462,8 +464,8 @@ def rerank_ce(question: str, chunks: List[Dict[str, Any]],
         out = [c for c, _ in ranked]
         return out[:top_k] if top_k else out
     except Exception as exc:
-        logger.debug("cross-encoder rerank failed, falling back: %s", exc)
-        return rerank(question, chunks, top_k=top_k)
+        logger.debug("cross-encoder rerank failed, keeping vector order: %s", exc)
+        return chunks[:top_k] if top_k else chunks
 
 
 # ---------------------------------------------------------------------

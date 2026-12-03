@@ -27,6 +27,23 @@ from typing import Dict, Any
 
 from ._emit import run_node
 
+import logging
+import concurrent.futures as _futures
+
+logger = logging.getLogger(__name__)
+
+# Long-lived pool used ONLY to put a hard timeout around the routing LLM
+# call. A module-level pool (not a `with` block) is deliberate: a
+# context-managed pool blocks on exit until the call finishes, defeating
+# the timeout. An orphaned slow call keeps running but never blocks the
+# user's request.
+_ROUTER_POOL = _futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="router")
+
+
+def _invoke_with_timeout(llm, prompt, timeout_s):
+    """Run llm.invoke(prompt); give up after timeout_s seconds."""
+    return _ROUTER_POOL.submit(llm.invoke, prompt).result(timeout=timeout_s)
+
 
 PROMPT = """You classify messages for a data agent. Respond with JSON only.
 
@@ -100,11 +117,22 @@ def fast_router(state: Dict[str, Any]) -> Dict[str, Any]:
                 "reformulation_confidence": 0.7,
             }
 
+        from django.conf import settings
+        timeout_s = float(getattr(settings, "AGENT_ROUTING_TIMEOUT_S", 8))
         try:
-            response = llm.invoke(PROMPT.format(history=transcript, message=msg))
+            response = _invoke_with_timeout(
+                llm, PROMPT.format(history=transcript, message=msg), timeout_s)
             raw = response.content if hasattr(response, "content") else str(response)
             parsed = _parse_json(raw)
+        except _futures.TimeoutError:
+            logger.warning("Routing timed out after %ss - defaulting to read", timeout_s)
+            return {
+                "intent": "read",
+                "reformulated_message": msg,
+                "reformulation_confidence": 0.7,
+            }
         except Exception:
+            logger.warning("Routing call failed - defaulting to read", exc_info=True)
             parsed = {}
 
         intent = parsed.get("intent", "read")

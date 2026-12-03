@@ -1,9 +1,10 @@
 """Celery tasks for data source maintenance."""
 import logging
 from celery import shared_task
+from django.db import transaction, connection
 from django.utils import timezone
 
-from .models import DataSource
+from .models import DataSource, SchemaTable
 from .connectors import get_connector
 from .introspection import sync_datasource_schema
 
@@ -19,16 +20,80 @@ def sync_all_schemas():
 
 @shared_task
 def sync_schema(datasource_id, with_llm_gotchas: bool = False):
-    """Introspect a single data source and update SchemaTable rows."""
+    """Introspect a single data source and update SchemaTable rows.
+
+    The mechanical pass (metadata + stats + sample rows) runs here and
+    returns fast so the tables are queryable immediately. Semantic
+    enrichment (LLM-written descriptions, column meanings, gotchas,
+    example queries) is chained as a SEPARATE follow-up task so it never
+    blocks the sync — it fills in the "understanding" in the background,
+    incrementally.
+    """
     try:
         ds = DataSource.objects.get(pk=datasource_id)
     except DataSource.DoesNotExist:
         return {"error": "Data source not found"}
 
     logger.info("Syncing schema for %s (%s)", ds.name, ds.type)
-    summary = sync_datasource_schema(ds, with_statistics=True, with_llm_gotchas=with_llm_gotchas)
+    # with_llm_gotchas stays False here on purpose — enrichment runs in
+    # its own task below so the mechanical sync returns quickly.
+    summary = sync_datasource_schema(ds, with_statistics=True,
+                                     with_llm_gotchas=False)
     logger.info("Schema sync for %s complete: %s", ds.name, summary)
+
+    # Kick off semantic enrichment in the background (incremental —
+    # already-understood tables are skipped).
+    enrich_schema_semantics.delay(str(ds.id))
     return summary
+
+
+@shared_task
+def enrich_schema_semantics(datasource_id, force=False):
+    """Second pass: give each table real MEANING with the LLM — a
+    description of what it holds, a plain-English meaning for every
+    column, gotchas, and example queries — then re-embed for better
+    semantic matching. Incremental: only touches tables not yet enriched,
+    so it's cheap to re-run.
+
+    This is what makes Schema Intelligence actually intelligent instead of
+    a dump of column names.
+    """
+    from .introspection.runner import enrich_table_semantics, table_needs_enrichment
+    try:
+        ds = DataSource.objects.get(pk=datasource_id)
+    except DataSource.DoesNotExist:
+        return {"error": "Data source not found"}
+
+    import time as _time
+    from django.conf import settings as _settings
+    pause = float(getattr(_settings, "AGENT_ENRICHMENT_PAUSE_S", 1.0))
+    enriched, skipped, failed = 0, 0, 0
+    for table in SchemaTable.objects.filter(datasource=ds).order_by("table_name"):
+        if not force and not table_needs_enrichment(table):
+            skipped += 1
+            continue
+        try:
+            # No transaction around this: the LLM call can take minutes and
+            # an open transaction that long holds locks and goes stale.
+            # enrich_table_semantics does its own short writes.
+            if enrich_table_semantics(table, force=force):
+                enriched += 1
+            else:
+                failed += 1
+        except Exception:
+            failed += 1
+            logger.warning("Enrichment failed for %s.%s (id=%s)",
+                           table.schema_name, table.table_name, table.pk,
+                           exc_info=True)
+            try:
+                connection.close()
+            except Exception:
+                pass
+        # Breathing room so live questions aren't starved on a shared model.
+        _time.sleep(pause)
+    result = {"enriched": enriched, "skipped": skipped, "failed": failed}
+    logger.info("Semantic enrichment for %s complete: %s", ds.name, result)
+    return result
 
 
 @shared_task

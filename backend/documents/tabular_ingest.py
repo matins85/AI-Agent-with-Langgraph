@@ -147,8 +147,8 @@ def _compute_column_stats(df: pd.DataFrame, col: str) -> Dict[str, Any]:
         "distinct_count": int(non_null.nunique()),
     }
     # Example values — the single most useful signal. Show up to 8 of the
-    # most common actual values so the model learns "lga_name contains
-    # 'Bebeji', 'Gezawa', ..." and can filter correctly.
+    # most common actual values so the model learns "this column holds values like X, Y, Z"
+    # and can filter correctly.
     try:
         top = non_null.value_counts().head(8).index.tolist()
         stats["sample_values"] = [_json_safe(v) for v in top]
@@ -219,13 +219,20 @@ def ingest_tabular(document) -> Dict[str, Any]:
         new_cols.append(c if n == 1 else f"{c}_{n}")
     df.columns = new_cols
 
-    # Build a unique table name: filename slug + 8-char suffix
+    # One stable table per document: filename slug + the document's own id.
+    # Re-processing the same document replaces its table instead of adding
+    # another copy with a new random suffix.
     base = _slug(Path(document.title).stem) or "upload"
-    table = f"{base}_{uuid.uuid4().hex[:8]}"
+    doc_key = uuid.UUID(str(document.id)).hex[:8]
+    table = f"{base}_{doc_key}"
     columns = [(c, _dtype_to_pg(df[c])) for c in df.columns]
+    source_hash = _file_hash(document.file.path)
+
+    replaced = _drop_previous_copies(document, table, source_hash)
 
     with transaction.atomic(), connection.cursor() as cur:
         cur.execute(f'CREATE SCHEMA IF NOT EXISTS "{UPLOADS_SCHEMA}"')
+        cur.execute(f'DROP TABLE IF EXISTS "{UPLOADS_SCHEMA}"."{table}"')
         col_sql = ", ".join(f'"{n}" {t}' for n, t in columns)
         cur.execute(
             f'CREATE TABLE "{UPLOADS_SCHEMA}"."{table}" '
@@ -259,7 +266,8 @@ def ingest_tabular(document) -> Dict[str, Any]:
     # Register the table with Schema Intelligence so the SQL agent
     # discovers it on its next relevant-tables scan.
     _register_schema(document, table, original_cols, columns, len(df),
-                     sample_rows=sample_rows, col_stats=col_stats)
+                     sample_rows=sample_rows, col_stats=col_stats,
+                     source_hash=source_hash)
 
     return {
         "schema": UPLOADS_SCHEMA,
@@ -267,20 +275,24 @@ def ingest_tabular(document) -> Dict[str, Any]:
         "columns": [{"original": o, "sql_name": n, "type": t}
                     for o, (n, t) in zip(original_cols, columns)],
         "row_count": int(len(df)),
+        "replaced": replaced,
     }
 
 
 def _register_schema(document, table_name: str, original_cols: List[str],
                      columns: List[Tuple[str, str]], row_count: int,
                      sample_rows: List[Dict[str, Any]] | None = None,
-                     col_stats: Dict[str, Dict[str, Any]] | None = None) -> None:
+                     col_stats: Dict[str, Dict[str, Any]] | None = None,
+                     source_hash: str = "") -> None:
     """Create the SchemaTable + SchemaColumn rows the agent uses to
     find relevant tables. Points at the app's own Postgres via a
     special DataSource row that we create once and reuse."""
     from datasources.models import DataSource, DataSourceType, SchemaTable, SchemaColumn
     from django.conf import settings
 
-    ds, _ = DataSource.objects.get_or_create(
+    ds = uploads_datasource()
+    if ds is None:
+        ds, _ = DataSource.objects.get_or_create(
         name="Uploaded Spreadsheets",
         defaults={
             "type": DataSourceType.POSTGRES,
@@ -292,8 +304,14 @@ def _register_schema(document, table_name: str, original_cols: List[str],
             "password": settings.DATABASES["default"]["PASSWORD"],
             "is_active": True,
             "last_connection_status": "ok",
+            "extra_options": {"include_schemas": [UPLOADS_SCHEMA],
+                              "is_uploads_store": True},
         },
-    )
+        )
+    _ensure_uploads_scope(ds)
+    # Remove any stale registration under this exact name before re-adding.
+    SchemaTable.objects.filter(datasource=ds, schema_name=UPLOADS_SCHEMA,
+                               table_name=table_name).delete()
 
     # Pre-compute the semantic embedding so find_relevant_tables finds
     # this table immediately, without waiting for the periodic sync.
@@ -323,7 +341,11 @@ def _register_schema(document, table_name: str, original_cols: List[str],
         ),
         # Store sample rows in intelligence so the SQL prompt can show the
         # model what the data actually looks like.
-        intelligence={"sample_rows": sample_rows or []},
+        intelligence={"sample_rows": sample_rows or [],
+                      "document_id": str(document.id),
+                      "source_hash": source_hash,
+                      # Placeholder text above: enrichment should replace it.
+                      "description_source": "placeholder"},
         row_count=row_count,
         last_synced=timezone.now(),
     )
@@ -333,9 +355,85 @@ def _register_schema(document, table_name: str, original_cols: List[str],
             table=tbl,
             name=sql_name,
             data_type=pg_type,
-            description=f"Original header: \"{original}\"",
+            # Left empty so schema enrichment writes a real meaning here.
+            description="",
             is_nullable=True,
             # Per-column stats (sample values, distinct count, range) so
             # the agent knows what values live in each column.
-            statistics=col_stats.get(sql_name, {}),
+            statistics={**col_stats.get(sql_name, {}), "original_header": str(original)},
         )
+
+
+# ----------------------------------------------------------------------
+# Keeping exactly one table per uploaded file
+# ----------------------------------------------------------------------
+def _file_hash(path: str) -> str:
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def uploads_datasource():
+    """The DataSource that points at upload tables, found by the flag we
+    store on it (falls back to the legacy row created before the flag)."""
+    from datasources.models import DataSource
+    ds = DataSource.objects.filter(extra_options__is_uploads_store=True).first()
+    if ds:
+        return ds
+    from datasources.models import SchemaTable
+    st = SchemaTable.objects.filter(schema_name=UPLOADS_SCHEMA).select_related("datasource").first()
+    return st.datasource if st else None
+
+
+def _ensure_uploads_scope(ds) -> None:
+    """Limit the uploads source to the uploads schema, so syncing it never
+    exposes the app's own internal tables (users, chats, settings)."""
+    opts = dict(ds.extra_options or {})
+    if opts.get("include_schemas") != [UPLOADS_SCHEMA] or not opts.get("is_uploads_store"):
+        opts["include_schemas"] = [UPLOADS_SCHEMA]
+        opts["is_uploads_store"] = True
+        ds.extra_options = opts
+        ds.save(update_fields=["extra_options"])
+
+
+def drop_upload_table(table_name: str) -> None:
+    """Drop a physical upload table and its Schema Intelligence entry."""
+    from datasources.models import SchemaTable
+    with connection.cursor() as cur:
+        cur.execute(f'DROP TABLE IF EXISTS "{UPLOADS_SCHEMA}"."{table_name}"')
+    SchemaTable.objects.filter(schema_name=UPLOADS_SCHEMA, table_name=table_name).delete()
+
+
+def _drop_previous_copies(document, new_table: str, source_hash: str) -> List[str]:
+    """Before importing, remove tables that are copies of this upload:
+    an earlier import of this same document, or an earlier upload of the
+    exact same file contents (same bytes). Different files that only share
+    a name are left alone."""
+    from datasources.models import SchemaTable
+    from django.db.models import Q
+    q = Q(intelligence__document_id=str(document.id))
+    if source_hash:
+        q |= Q(intelligence__source_hash=source_hash)
+    dropped = []
+    for st in SchemaTable.objects.filter(Q(schema_name=UPLOADS_SCHEMA) & q):
+        if st.table_name != new_table:
+            drop_upload_table(st.table_name)
+            dropped.append(st.table_name)
+    if dropped:
+        logger.info("Replaced earlier copies of %s: %s", document.title, dropped)
+    return dropped
+
+
+def drop_tables_for_document(document) -> List[str]:
+    """Called when a document is deleted: remove the table(s) it created."""
+    from datasources.models import SchemaTable
+    names = list(SchemaTable.objects.filter(
+        schema_name=UPLOADS_SCHEMA,
+        intelligence__document_id=str(document.id),
+    ).values_list("table_name", flat=True))
+    for n in names:
+        drop_upload_table(n)
+    return names

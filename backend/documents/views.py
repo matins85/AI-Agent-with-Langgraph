@@ -50,6 +50,15 @@ class DocumentDetailView(generics.RetrieveDestroyAPIView):
         .save() is a no-op).
         """
         file_field = instance.file
+        # Drop the database table this upload created, so it can't come
+        # back as a ghost copy on the next sync.
+        try:
+            from .tabular_ingest import drop_tables_for_document
+            drop_tables_for_document(instance)
+        except Exception:
+            import logging
+            logging.getLogger(__name__).warning(
+                "Could not drop upload table for document %s", instance.pk, exc_info=True)
         instance.delete()
         # Delete the file AFTER the row is gone so a mid-transaction
         # rollback doesn't leave us with no row AND no file.

@@ -148,6 +148,10 @@ class SQLConnector(BaseConnector):
 
     def _user_schemas(self, inspector) -> List[Optional[str]]:
         all_schemas = inspector.get_schema_names()
+        # Optional scope set on the data source: only these schemas.
+        include = (self.datasource.extra_options or {}).get("include_schemas")
+        if include:
+            return [s for s in all_schemas if s in set(include)]
         if self.datasource.type == DataSourceType.POSTGRES:
             return [s for s in all_schemas
                     if s not in {"information_schema", "pg_catalog", "pg_toast"}
@@ -293,6 +297,17 @@ class SQLConnector(BaseConnector):
                             str(_j(row[0])): round((row[1] / total * 100), 2)
                             for row in dist
                         }
+                    elif distinct > 20:
+                        # Many distinct values: keep a few real examples so
+                        # the AI can see what this column actually holds.
+                        ex = conn.execute(text(
+                            f"SELECT DISTINCT {column_quoted} FROM {qualified} "
+                            f"WHERE {column_quoted} IS NOT NULL LIMIT 8"
+                        )).fetchall() if self.datasource.type != DataSourceType.MSSQL else conn.execute(text(
+                            f"SELECT DISTINCT TOP 8 {column_quoted} FROM {qualified} "
+                            f"WHERE {column_quoted} IS NOT NULL"
+                        )).fetchall()
+                        stats["sample_values"] = [str(_j(r[0]))[:60] for r in ex]
         except SQLAlchemyError:
             # Column-level stats are best-effort — move on if a type doesn't cooperate
             pass

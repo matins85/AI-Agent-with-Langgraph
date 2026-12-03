@@ -65,6 +65,17 @@ def process_document(document_id: str):
             ])
             logger.info("Imported %s as %s.%s (%d rows)", doc.title,
                         summary["schema"], summary["table"], summary["row_count"])
+            # Fire semantic enrichment for the uploaded table so the agent
+            # understands what its columns MEAN, not just their names.
+            # Incremental, so it only touches the table we just added.
+            try:
+                from datasources.tasks import enrich_schema_semantics
+                from .tabular_ingest import uploads_datasource
+                ds = uploads_datasource()
+                if ds:
+                    enrich_schema_semantics.delay(str(ds.id))
+            except Exception as exc:
+                logger.warning("Could not trigger enrichment for upload: %s", exc)
             return {"table": f"{summary['schema']}.{summary['table']}",
                     "rows": summary["row_count"]}
         except Exception as exc:
