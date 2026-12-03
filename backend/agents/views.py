@@ -93,6 +93,7 @@ class ChatStreamView(APIView):
                     user=request.user,
                     conversation_id=conversation_id,
                     message=message,
+                    sources=request.data.get("sources"),
                 ):
                     if event["type"] == "token":
                         token_buf.append(event.get("content", ""))

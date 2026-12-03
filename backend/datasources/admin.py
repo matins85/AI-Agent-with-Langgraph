@@ -1,5 +1,5 @@
 from django.contrib import admin
-from .models import DataSource, SchemaTable, SchemaColumn, DataSourceGotcha
+from .models import DataSource, SchemaTable, SchemaColumn, DataSourceGotcha, ValueAlias
 
 
 class SchemaColumnInline(admin.TabularInline):
@@ -29,3 +29,13 @@ class DataSourceGotchaAdmin(admin.ModelAdmin):
     list_display = ("datasource", "rule", "source", "confidence", "created_at")
     list_filter = ("datasource",)
     search_fields = ("rule", "source")
+
+
+@admin.register(ValueAlias)
+class ValueAliasAdmin(admin.ModelAdmin):
+    """Words people use for real values, saved when a user answers the
+    agent's clarification question (or added here by an admin)."""
+    list_display = ("alias", "values", "source", "column", "created_by", "created_at")
+    list_filter = ("source",)
+    search_fields = ("alias", "column__name", "column__table__table_name")
+    raw_id_fields = ("column", "created_by")

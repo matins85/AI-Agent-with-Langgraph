@@ -2,6 +2,7 @@ import { useState, KeyboardEvent } from 'react'
 import { Input, Button } from 'antd'
 import { ArrowUpOutlined, PauseOutlined } from '@ant-design/icons'
 import { useChatStore } from '@/stores/chatStore'
+import { SourcePicker } from './SourcePicker'
 
 const { TextArea } = Input
 
@@ -61,6 +62,9 @@ export function ChatInput({ onSend }: Props) {
               paddingRight: 44,
             }}
           />
+          <div style={{ marginTop: 6 }}>
+            <SourcePicker />
+          </div>
           <div style={{
             position: 'absolute',
             right: 10,

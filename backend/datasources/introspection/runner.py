@@ -300,7 +300,7 @@ def _has_placeholder_text(table: SchemaTable) -> bool:
     return False
 
 
-def table_needs_enrichment(table: SchemaTable) -> bool:
+def _needs_descriptions(table: SchemaTable) -> bool:
     """Has this table been semantically enriched yet? We enrich once and
     skip on later syncs, so re-syncing a big DB doesn't re-run the LLM on
     every table every time. A table counts as enriched when it has a
@@ -396,7 +396,7 @@ def _mark_enrichment(table: SchemaTable, status: str, detail: str = "") -> None:
     SchemaTable.objects.filter(pk=table.pk).update(intelligence=intel)
 
 
-def enrich_table_semantics(table: SchemaTable, force: bool = False) -> bool:
+def _enrich_descriptions(table: SchemaTable, force: bool = False) -> bool:
     """Give a table meaning: a plain-English description, a meaning for each
     column and notes a query-writer must know, then re-embed it so questions
     match on meaning rather than column names. Returns True if it enriched.
@@ -405,7 +405,7 @@ def enrich_table_semantics(table: SchemaTable, force: bool = False) -> bool:
     earlier are refreshed. Every outcome is recorded in
     intelligence["enrichment"] so failures are visible instead of silent."""
     from django.conf import settings
-    if not force and not table_needs_enrichment(table):
+    if not force and not _needs_descriptions(table):
         return False
 
     from agents.llm_factory import get_llm_for_role
@@ -519,6 +519,15 @@ def enrich_table_semantics(table: SchemaTable, force: bool = False) -> bool:
     logger.info("Enriched %s.%s: %d/%d columns described",
                 table.schema_name, table.table_name, len(meanings), len(col_names))
     return True
+
+
+def table_needs_enrichment(table: SchemaTable) -> bool:
+    return _needs_descriptions(table)
+
+
+def enrich_table_semantics(table: SchemaTable, force: bool = False) -> bool:
+    """Describe the table and its columns (see _enrich_descriptions)."""
+    return _enrich_descriptions(table, force=force)
 
 
 # Back-compat alias — older callers used this name.

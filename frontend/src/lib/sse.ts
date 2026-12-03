@@ -12,6 +12,8 @@ import type { AgentEvent } from '@/types'
 export interface StreamChatPayload {
   conversation_id?: string | null
   message: string
+  /** null/omitted lists = all sources the user may use; [] = none. */
+  sources?: { datasources: string[] | null; documents: string[] | null }
 }
 
 export interface StreamOptions {

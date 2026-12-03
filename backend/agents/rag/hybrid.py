@@ -64,13 +64,22 @@ def _is_simple_question(q: str) -> bool:
 
 
 # ---------------------------------------------------------------- source checks
+def _rag_top_k() -> int:
+    """How many passages reach the answer model (best first)."""
+    from django.conf import settings as _s
+    return int(getattr(_s, "RAG_TOP_K", 12))
+
+
 def _user_has_documents(user_id: Optional[int]) -> bool:
     if user_id is None:
         return False
     try:
-        from documents.models import Document
-        return Document.objects.filter(
-            user_id=user_id, status="ready", chunk_count__gt=0
+        # Count only documents that actually have text passages. Uploaded
+        # spreadsheets become database tables (no passages) and must not
+        # trigger document search on every question.
+        from documents.models import DocumentChunk
+        return DocumentChunk.objects.filter(
+            document__user_id=user_id, document__status="ready"
         ).exists()
     except Exception as e:
         print(f"[hybrid WARN] couldn't check user documents: {e}", flush=True)
@@ -104,7 +113,8 @@ def _user_has_datasources(
 
 
 # ---------------------------------------------------------------- workers
-def _retrieve_docs(question: str, user_id: Optional[int]) -> List[Dict[str, Any]]:
+def _retrieve_docs(question: str, user_id: Optional[int],
+                   document_ids: Optional[List[str]] = None) -> List[Dict[str, Any]]:
     """Advanced retrieval with a fast path for simple questions.
 
     SIMPLE questions (short, single-clause) take the FAST path: one
@@ -131,9 +141,9 @@ def _retrieve_docs(question: str, user_id: Optional[int]) -> List[Dict[str, Any]
             hits = vector_retrieve(
                 question, user_id=user_id,
                 limit=_SIMPLE_MAX_LIMIT, min_similarity=SIMILARITY_FLOOR,
-                exhaustive=False,
+                exhaustive=False, document_ids=document_ids,
             ) or []
-            ranked = rerank_ce(question, hits)
+            ranked = rerank_ce(question, hits, top_k=_rag_top_k())
             print(f"[hybrid fast-path] {len(ranked)} chunks "
                   f"for {question[:60]!r}", flush=True)
             return ranked
@@ -162,16 +172,20 @@ def _retrieve_docs(question: str, user_id: Optional[int]) -> List[Dict[str, Any]
             if k and k not in seen_q:
                 seen_q.add(k); unique_queries.append(q)
 
-        seen = {}
-        for q in unique_queries:
+        from django.conf import settings as _s
+        per_query = int(getattr(_s, "RAG_CANDIDATES_PER_QUERY", 40))
+
+        def _one(q):
             try:
-                hits = vector_retrieve(
-                    q, user_id=user_id,
-                    limit=10000, min_similarity=0.0,
-                    exhaustive=True,
-                )
+                return vector_retrieve(q, user_id=user_id, limit=per_query,
+                                       min_similarity=SIMILARITY_FLOOR, exhaustive=False,
+                                       document_ids=document_ids) or []
             except Exception:
-                hits = []
+                return []
+        seen = {}
+        with ThreadPoolExecutor(max_workers=4) as qpool:
+            all_hits = list(qpool.map(_one, unique_queries))
+        for hits in all_hits:
             for h in hits:
                 cid = h.get("chunk_id")
                 if cid and cid not in seen:
@@ -179,7 +193,7 @@ def _retrieve_docs(question: str, user_id: Optional[int]) -> List[Dict[str, Any]
         merged = list(seen.values())
         # Cross-encoder rerank against the ORIGINAL question. Local model
         # is fast; falls back to LLM reranker if the lib isn't installed.
-        ranked = rerank_ce(question, merged)
+        ranked = rerank_ce(question, merged, top_k=_rag_top_k())
         print(f"[hybrid] multi-query retrieve: {len(ranked)} chunks "
               f"(from {len(unique_queries)} query variants) "
               f"for {question[:60]!r}", flush=True)
@@ -189,7 +203,8 @@ def _retrieve_docs(question: str, user_id: Optional[int]) -> List[Dict[str, Any]
         try:
             return vector_retrieve(
                 question, user_id=user_id,
-                limit=10000, min_similarity=0.0, exhaustive=True,
+                limit=_rag_top_k(), min_similarity=SIMILARITY_FLOOR, exhaustive=False,
+                document_ids=document_ids,
             )
         except Exception:
             return []
@@ -220,63 +235,74 @@ def hybrid_retrieve(
     question: str,
     user_id: Optional[int] = None,
     datasource_ids: Optional[List[str]] = None,
+    document_ids: Optional[List[str]] = None,
+    prefer_ds_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Retrieve from every source the user has, in parallel.
+    """Retrieve from the sources the user has (or picked), in parallel.
 
-    Returns:
-        {
-            "strategy": "vector" | "sql" | "vector+sql" | "none",
-            "contexts": [
-                {"kind": "documents", "items": [chunk, ...]},
-                {"kind": "sql_plan", "items": [plan]},
-            ],
-        }
+    datasource_ids / document_ids: None = all allowed, [] = none, list = only those.
+    Data source choice is evidence-based (see source_choice). When the best
+    two sources are too close to call, a query is planned for both and the
+    retrieve node keeps whichever actually has the data.
     """
-    has_docs = _user_has_documents(user_id)
-    has_ds = _user_has_datasources(user_id, datasource_ids)
+    from .source_choice import rank_sources, sources_to_try
+    import time as _tt
 
-    # Semantic table match — only plan SQL when the question actually maps
-    # to at least one table in the user's schema. Embedding-based, not keyword.
+    use_docs = document_ids is None or len(document_ids) > 0
+    use_ds = datasource_ids is None or len(datasource_ids) > 0
+    has_docs = use_docs and _user_has_documents(user_id)
+    has_ds = use_ds and _user_has_datasources(user_id, datasource_ids)
+
+    _tm = _tt.monotonic()
     relevant_tables: List[Dict[str, Any]] = []
     if has_ds:
         try:
             relevant_tables = find_relevant_tables(
-                question, datasource_ids=datasource_ids, limit=5
+                question, datasource_ids=datasource_ids, limit=8, user_id=user_id
             ) or []
         except Exception as e:
             print(f"[hybrid WARN] find_relevant_tables failed: {e}", flush=True)
+    ranked = rank_sources(question, relevant_tables, prefer_ds_id=prefer_ds_id)
+    candidates = sources_to_try(ranked)
+    print(f"[timing]   match tables         {int((_tt.monotonic()-_tm)*1000):>6d} ms", flush=True)
+    if ranked:
+        print("[hybrid] sources: " + "; ".join(
+            f"{r['name']}={r['score']}{(' (' + ', '.join(r['reasons']) + ')') if r['reasons'] else ''}"
+            for r in ranked[:4]), flush=True)
 
     strategies: List[str] = []
     contexts: List[Dict[str, Any]] = []
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        jobs: Dict[str, Any] = {}
-
-        if has_docs:
-            jobs["vector"] = pool.submit(_retrieve_docs, question, user_id)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        doc_job = pool.submit(_retrieve_docs, question, user_id, document_ids) if has_docs else None
+        sql_jobs = [(c, pool.submit(_plan_sql, question, [c["datasource_id"]], c["tables"][:5]))
+                    for c in candidates]
+        _t0 = _tt.monotonic()
+        if doc_job is not None:
             strategies.append("vector")
-
-        if relevant_tables:
-            jobs["sql"] = pool.submit(
-                _plan_sql, question, datasource_ids, relevant_tables
-            )
-            strategies.append("sql")
-
-        if "vector" in jobs:
-            chunks = jobs["vector"].result() or []
-            contexts.append({"kind": "documents", "items": chunks})
-
-        if "sql" in jobs:
-            plan = jobs["sql"].result()
+            contexts.append({"kind": "documents", "items": doc_job.result() or []})
+            print(f"[timing]   docs search          {int((_tt.monotonic()-_t0)*1000):>6d} ms", flush=True)
+        plans = []
+        for rank, (c, job) in enumerate(sql_jobs):
+            plan = job.result()
             if plan:
-                contexts.append({"kind": "sql_plan", "items": [plan]})
+                plan["source_rank"] = rank
+                plan["source_score"] = c["score"]
+                plan.setdefault("datasource_name", c["name"])
+                plans.append(plan)
+        if sql_jobs:
+            strategies.append("sql")
+            print(f"[timing]   write query          {int((_tt.monotonic()-_t0)*1000):>6d} ms"
+                  f" ({len(sql_jobs)} source{'s' if len(sql_jobs) > 1 else ''})", flush=True)
+        if plans:
+            contexts.append({"kind": "sql_plan", "items": plans})
 
     strategy = "+".join(strategies) if strategies else "none"
-    print(f"[hybrid] hybrid_retrieve: strategy={strategy} has_docs={has_docs} has_ds={has_ds} tables={len(relevant_tables)}", flush=True)
+    print(f"[hybrid] hybrid_retrieve: strategy={strategy} has_docs={has_docs} has_ds={has_ds} "
+          f"tables={len(relevant_tables)} sources_tried={len(candidates)}", flush=True)
     return {"strategy": strategy, "contexts": contexts}
 
 
-# ---------------------------------------------------------------- back-compat
 def classify_strategy(
     question: str,
     has_documents: bool = False,

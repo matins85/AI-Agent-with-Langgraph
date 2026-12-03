@@ -19,6 +19,7 @@ import { AnalyticsRenderer } from '@/components/analytics/AnalyticsRenderer'
 import { ApprovalCard, type ApprovalEvent } from '@/components/approval/ApprovalCard'
 import { CodeBlock } from './CodeBlock'
 import { SourcesPanel } from './SourcesPanel'
+import { ClarificationOptions } from './ClarificationOptions'
 import type { Message, ModelUsed, Source } from '@/types'
 
 const MARKDOWN_COMPONENTS = {
@@ -135,9 +136,17 @@ function MessageBubbleImpl({
         </div>
       )}
 
+      {/* Clarification — the agent asks what a word means, with real
+          values from the data as one-click answers. */}
+      {attachments?.filter((a: any) => a?.type === 'clarification' && !a.resolved)
+        .map((a: any, i: number) => (
+          <ClarificationOptions key={`clar-${i}`} messageId={message.id}
+                                options={a.options ?? []} streaming={!!streaming} />
+        ))}
+
       {/* Analytics (tables, charts) */}
-      {attachments && attachments.length > 0 && (
-        <AnalyticsRenderer attachments={attachments} />
+      {attachments && attachments.filter((a: any) => a?.type !== 'clarification').length > 0 && (
+        <AnalyticsRenderer attachments={attachments.filter((a: any) => a?.type !== 'clarification')} />
       )}
 
       {/* Sources — citations the agent used to ground this reply.

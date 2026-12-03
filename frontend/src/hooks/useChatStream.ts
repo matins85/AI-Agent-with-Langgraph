@@ -33,7 +33,11 @@ export function useChatStream() {
       setAbortController(controller)
 
       await streamChat(
-        { conversation_id: activeConversationId, message: text },
+        {
+          conversation_id: activeConversationId,
+          message: text,
+          sources: useChatStore.getState().selectedSources,
+        },
         {
           signal: controller.signal,
           onEvent: (event) => applyEvent(event),

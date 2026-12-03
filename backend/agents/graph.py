@@ -138,6 +138,10 @@ class AgentState(TypedDict, total=False):
     approval_id: str
     needs_approval: bool
     needs_clarification: bool
+    datasource_ids: Optional[List[str]]
+    document_ids: Optional[List[str]]
+    value_clarification: Dict[str, Any]
+    resumed_clarification: Dict[str, Any]
     clarification_reason: str
     clarification_candidates: List[Dict[str, Any]]
     clarification_target_type: str
@@ -513,6 +517,30 @@ def _humanize_token_stream(raw_chunks):
         yield emit
 
 
+def _rows_for_llm(result: Dict[str, Any]) -> str:
+    """Query rows as a compact table (header once, one line per row) and
+    capped, so the answer model gets the data without tens of thousands
+    of tokens of indented JSON. The true total is always stated."""
+    rows = result.get("rows") or []
+    cap = int(getattr(settings, "AGENT_MAX_ROWS_TO_LLM", 200))
+    total = result.get("rowcount") or len(rows)
+    shown = rows[:cap]
+    cols = list(shown[0].keys()) if shown and isinstance(shown[0], dict) else []
+    def cell(v):
+        t = "" if v is None else str(v)
+        return t.replace("|", "/").replace("\n", " ")[:200]
+    lines = [" | ".join(cols)] if cols else []
+    for r in shown:
+        lines.append(" | ".join(cell(r.get(c)) for c in cols) if cols else cell(r))
+    note = f"[Query returned {total} rows"
+    if result.get("truncated"):
+        note += " (more exist beyond the safety limit)"
+    if len(rows) > len(shown):
+        note += (f"; showing the first {len(shown)}. Use the total for counts and say "
+                 f"there are more than you list")
+    return note + "]\n" + "\n".join(lines)
+
+
 def _render_context(state: AgentState) -> str:
     import json
     parts = []
@@ -597,17 +625,20 @@ def _render_context(state: AgentState) -> str:
         # the query text makes it say unhelpful things like "the context
         # only contains the SQL query, not the results."
 
+    _rc = state.get("resumed_clarification") or {}
+    if _rc.get("values") or _rc.get("meaning"):
+        meant = (", ".join(repr(v) for v in _rc["values"]) if _rc.get("values")
+                 else _rc.get("meaning"))
+        parts.append(f'[The user just told us "{_rc.get("term")}" means: {meant}. '
+                     "Answer their original question using that.]")
+
     for e in state.get("executed_queries") or []:
         result = e.get("result", {})
         if result.get("rows"):
             # Feed EVERY row to the LLM, not a sample. If the executor had
             # to truncate (cap=10000), the row count reflects that;
             # otherwise the LLM sees the full result set.
-            parts.append(
-                f"[Query returned {result.get('rowcount')} rows"
-                f"{' (truncated)' if result.get('truncated') else ''}]\n"
-                f"{json.dumps(result['rows'], indent=2, default=str)}"
-            )
+            parts.append(_rows_for_llm(result))
         elif result.get("success"):
             # Query ran fine but matched nothing. Tell the LLM plainly so
             # it says "no records match" instead of talking about the query.
@@ -658,7 +689,8 @@ def _get_or_create_conversation(user, conversation_id: Optional[str]) -> Convers
     return Conversation.objects.create(user=user, title="New conversation")
 
 
-def run_agent_stream(user, conversation_id: Optional[str], message: str) -> Iterator[Dict[str, Any]]:
+def run_agent_stream(user, conversation_id: Optional[str], message: str,
+                     sources: Optional[Dict[str, Any]] = None) -> Iterator[Dict[str, Any]]:
     """
     Run the agent and yield events as they happen — including every LLM token.
 
@@ -680,6 +712,23 @@ def run_agent_stream(user, conversation_id: Optional[str], message: str) -> Iter
         "message_id": str(user_msg.id),
     }
 
+    # Was the agent waiting for an answer to a clarification question?
+    resumed = None
+    try:
+        from agents.clarification import resolve_pending
+        resumed = resolve_pending(conv, message, user, exclude_message_id=user_msg.id)
+    except Exception:
+        logger.warning("Clarification resume failed", exc_info=True)
+    run_message = message
+    if resumed and resumed.get("question"):
+        # Re-run the ORIGINAL question; the saved meaning now makes the
+        # user's word map to the values they picked.
+        from agents.clarification import question_with_answer
+        run_message = question_with_answer(resumed)
+        yield {"type": "step", "node": "clarification", "status": "complete",
+               "summary": f"Using your answer for \"{resumed.get('term')}\"",
+               "timestamp": time.time()}
+
     assistant_msg = Message.objects.create(
         conversation=conv,
         role=MessageRole.ASSISTANT,
@@ -691,9 +740,19 @@ def run_agent_stream(user, conversation_id: Optional[str], message: str) -> Iter
         "user_id": user.id,
         "conversation_id": str(conv.id),
         "message_id": str(assistant_msg.id),
-        "raw_message": message,
+        "raw_message": run_message,
         "events": [],
     }
+    if resumed and resumed.get("question"):
+        state["resumed_clarification"] = resumed
+    # Sources the user picked in the chat box (None = all they may use).
+    sel = sources if isinstance(sources, dict) else {}
+    if isinstance(sel.get("datasources"), list):
+        state["datasource_ids"] = [str(x) for x in sel["datasources"]]
+    if isinstance(sel.get("documents"), list):
+        state["document_ids"] = [str(x) for x in sel["documents"]]
+    if resumed and resumed.get("datasource_ids"):
+        state["datasource_ids"] = resumed["datasource_ids"]
 
     graph = get_graph()
     last_event_count = 0
@@ -712,7 +771,8 @@ def run_agent_stream(user, conversation_id: Optional[str], message: str) -> Iter
     # --------------------------------------------------------------
     try:
         from agents.rag.advanced import cache_lookup
-        hit = cache_lookup(message, user_id=user.id)
+        hit = None if (state.get("resumed_clarification") or "datasource_ids" in state
+                       or "document_ids" in state) else cache_lookup(message, user_id=user.id)
     except Exception:
         hit = None
     if hit:
@@ -802,8 +862,23 @@ def run_agent_stream(user, conversation_id: Optional[str], message: str) -> Iter
         yield _step("response_generator", "running", "Writing answer")
 
         full = ""
+        _answer_t0 = time.monotonic()
+        _first_token_logged = False
 
-        if intent == "clarify":
+        if state.get("value_clarification"):
+            from agents.clarification import clarification_text, make_attachment
+            vc = state["value_clarification"]
+            text = clarification_text(vc)
+            full = text
+            yield _token(text)
+            yield {"type": "clarification", "term": vc.get("term"),
+                   "options": vc.get("options") or [], "timestamp": time.time()}
+            try:
+                assistant_msg.attachments = list(assistant_msg.attachments or []) + [make_attachment(vc)]
+                assistant_msg.save(update_fields=["attachments"])
+            except Exception:
+                logger.warning("Could not store pending clarification", exc_info=True)
+        elif intent == "clarify":
             text = (
                 "I'm not sure I understood you. Could you rephrase or add detail? "
                 f"Here's what I thought you meant: \"{state.get('reformulated_message', '')}\""
@@ -812,14 +887,12 @@ def run_agent_stream(user, conversation_id: Optional[str], message: str) -> Iter
                 tok = word + " "
                 full += tok
                 yield _token(tok)
-                time.sleep(0.02)
         elif intent == "chitchat":
             text = "I'm your data agent. Ask me about your data, request analytics, or make a change."
             for word in text.split(" "):
                 tok = word + " "
                 full += tok
                 yield _token(tok)
-                time.sleep(0.02)
         else:
             llm = None
             _reasoning_model = None
@@ -852,30 +925,36 @@ def run_agent_stream(user, conversation_id: Optional[str], message: str) -> Iter
                     _first_token = True
                     for tok in _humanize_token_stream(llm.stream(prompt)):
                         if _first_token:
-                            print("[graph] first token received", flush=True)
+                            print(f"[timing]   answer first word    "
+                                  f"{int((time.monotonic()-_answer_t0)*1000):>6d} ms "
+                                  f"(prompt ~{_estimate_tokens(prompt)} tokens)", flush=True)
                             _first_token = False
                         if tok:
                             full += tok
                             yield _token(tok)
                 except Exception as e:
-                    logger.exception("LLM streaming failed, falling back to invoke")
-                    try:
-                        response = llm.invoke(prompt)
-                        text = response.content if hasattr(response, "content") else str(response)
-                        # Chunk by word so the UI still feels alive
-                        for word in text.split(" "):
-                            tok = word + " "
-                            full += tok
-                            yield _token(tok)
-                            time.sleep(0.005)
-                    except Exception as e2:
-                        err = f"⚠ Response generation failed: {e2}"
-                        for word in err.split(" "):
-                            tok = word + " "
-                            full += tok
-                            yield _token(tok)
+                    logger.exception("LLM streaming failed")
+                    # Retrying a slow/timed-out model doubles the wait, and if
+                    # part of the answer already arrived we keep it.
+                    _timed_out = "timeout" in type(e).__name__.lower()
+                    if full.strip():
+                        pass  # keep the part of the answer that already arrived
+                    elif _timed_out:
+                        full = "The model took too long to answer. Please try again in a moment."
+                        yield _token(full)
+                    else:
+                        try:
+                            response = llm.invoke(prompt)
+                            text = response.content if hasattr(response, "content") else str(response)
+                            full += text
+                            yield _token(text)
+                        except Exception as e2:
+                            err = f"⚠ Response generation failed: {e2}"
+                            full += err
+                            yield _token(err)
 
         state["response"] = full
+        print(f"[timing]   answer complete      {int((time.monotonic()-_answer_t0)*1000):>6d} ms", flush=True)
         duration_ms = int((timezone.now() - started).total_seconds() * 1000)
         yield _step("response_generator", "complete", "Writing answer")
         _persist_step(state["message_id"], "response_generator", StepStatus.COMPLETE,
@@ -889,7 +968,9 @@ def run_agent_stream(user, conversation_id: Optional[str], message: str) -> Iter
             assistant_msg.sources = state.get("sources") or []
             assistant_msg.models_used = state.get("models_used") or []
             if state.get("attachments"):
-                assistant_msg.attachments = state["attachments"]
+                kept = [a for a in (assistant_msg.attachments or [])
+                        if isinstance(a, dict) and a.get("type") == "clarification"]
+                assistant_msg.attachments = list(state["attachments"]) + kept
             if state.get("scores"):
                 assistant_msg.scores = state["scores"]
             assistant_msg.save(update_fields=[
@@ -969,7 +1050,8 @@ def run_agent_stream(user, conversation_id: Optional[str], message: str) -> Iter
             _ok_unvalidated = ((not _validate_on) and not state.get("error")
                                and (_rows or _docs)
                                and len(state.get("response") or "") > 20)
-            if (tier == "pass" or _ok_unvalidated) and state.get("response"):
+            if ((tier == "pass" or _ok_unvalidated) and state.get("response")
+                    and not state.get("value_clarification")):
                 from agents.rag.advanced import cache_save
                 cache_save(
                     question=message,

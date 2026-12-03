@@ -433,3 +433,17 @@ AGENT_AGENTIC_RETRY = os.environ.get("AGENT_AGENTIC_RETRY", "0") == "1"
 AGENT_ENRICHMENT_TIMEOUT_S = int(os.environ.get("AGENT_ENRICHMENT_TIMEOUT_S", "180"))
 AGENT_ENRICHMENT_COL_BATCH = int(os.environ.get("AGENT_ENRICHMENT_COL_BATCH", "40"))
 AGENT_ENRICHMENT_PAUSE_S = float(os.environ.get("AGENT_ENRICHMENT_PAUSE_S", "1"))
+
+# Speed: how much data reaches the answer model, and hosted-model limits.
+AGENT_MAX_ROWS_TO_LLM = int(os.environ.get("AGENT_MAX_ROWS_TO_LLM", "200"))
+RAG_TOP_K = int(os.environ.get("RAG_TOP_K", "12"))
+RAG_CANDIDATES_PER_QUERY = int(os.environ.get("RAG_CANDIDATES_PER_QUERY", "40"))
+AGENT_LLM_TIMEOUT_S = float(os.environ.get("AGENT_LLM_TIMEOUT_S", "45"))
+AGENT_LLM_MAX_RETRIES = int(os.environ.get("AGENT_LLM_MAX_RETRIES", "1"))
+AGENT_REASONING_EFFORT = os.environ.get("AGENT_REASONING_EFFORT", "")
+CLARIFY_REPLY_MAX_WORDS = int(os.environ.get("CLARIFY_REPLY_MAX_WORDS", "8"))
+# Choosing the data source: closeness at which both top sources are tried,
+# and score bonuses for a source named in the question / used last.
+AGENT_SOURCE_MARGIN = float(os.environ.get("AGENT_SOURCE_MARGIN", "0.04"))
+AGENT_SOURCE_NAME_BONUS = float(os.environ.get("AGENT_SOURCE_NAME_BONUS", "0.3"))
+AGENT_SOURCE_FOLLOWUP_BONUS = float(os.environ.get("AGENT_SOURCE_FOLLOWUP_BONUS", "0.05"))

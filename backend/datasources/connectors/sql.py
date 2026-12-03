@@ -1,7 +1,7 @@
 """SQLAlchemy-based connector for Postgres, MySQL, SQLite, MSSQL."""
 from __future__ import annotations
 import warnings
-from typing import Any, Dict, List, Optional
+from typing import Tuple, Any, Dict, List, Optional
 from urllib.parse import quote_plus
 
 from sqlalchemy import create_engine, text, inspect
@@ -240,6 +240,35 @@ class SQLConnector(BaseConnector):
             parts.append(f"{quote}{schema}{quote}")
         parts.append(f"{quote}{table}{quote}")
         return ".".join(parts)
+
+    def _qcol(self, column: str) -> str:
+        return f"`{column}`" if self.datasource.type == DataSourceType.MYSQL else f'"{column}"'
+
+    def search_values(self, schema: str, table: str, column: str,
+                      terms: List[str], limit: int = 50) -> List[Tuple[Any, int]]:
+        """Values that start with any term, or have a word starting with it
+        (case-insensitive). Used to find names live instead of storing them."""
+        terms = [t for t in terms if t]
+        if not terms:
+            return []
+        q, c = self._qualify(schema, table), self._qcol(column)
+        conds, params = [], {}
+        for i, t in enumerate(terms):
+            esc = t.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+            params[f"a{i}"] = f"{esc}%"
+            params[f"b{i}"] = f"% {esc}%"
+            # '!' as escape character works the same on every SQL dialect.
+            conds.append(f"LOWER({c}) LIKE :a{i} ESCAPE '!' OR LOWER({c}) LIKE :b{i} ESCAPE '!'")
+        where = " OR ".join(f"({x})" for x in conds)
+        lim = int(limit)
+        if self.datasource.type == DataSourceType.MSSQL:
+            sql = (f"SELECT TOP {lim} {c}, COUNT(*) AS n FROM {q} WHERE {where} "
+                   f"GROUP BY {c} ORDER BY n DESC")
+        else:
+            sql = (f"SELECT {c}, COUNT(*) AS n FROM {q} WHERE {where} "
+                   f"GROUP BY {c} ORDER BY n DESC LIMIT {lim}")
+        with self.engine.connect() as conn:
+            return [(r[0], int(r[1])) for r in conn.execute(text(sql), params).fetchall()]
 
     def column_statistics(self, schema: str, table: str, column: str,
                           data_type: str) -> Dict[str, Any]:

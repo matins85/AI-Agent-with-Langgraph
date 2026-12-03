@@ -39,8 +39,10 @@ def vector_retrieve(
     limit: int = 6,
     min_similarity: float = 0.3,
     exhaustive: bool = False,
+    document_ids: Optional[List[str]] = None,
 ) -> List[Dict[str, Any]]:
     """Return document chunks relevant to `query`.
+    `document_ids`: only search these documents (None = all of the user's).
 
     exhaustive=False → top `limit` chunks by cosine similarity (classic RAG).
     exhaustive=True  → every chunk of every document whose top chunk
@@ -67,6 +69,8 @@ def vector_retrieve(
         )
         if user_id is not None:
             qs = qs.filter(document__user_id=user_id)
+        if document_ids is not None:
+            qs = qs.filter(document_id__in=document_ids)
 
         # Cosine distance: 0 = identical, 2 = opposite. similarity = 1 - distance.
         ranked = (
@@ -139,6 +143,7 @@ def find_relevant_tables(
     query: str,
     datasource_ids: Optional[List[str]] = None,
     limit: int = 5,
+    user_id: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
     """Semantic table discovery.
 
@@ -148,13 +153,18 @@ def find_relevant_tables(
     matching when no embeddings are populated yet (first-time setup).
 
     Score signals layered on top of similarity:
-      - uploads-schema boost (user uploads are almost always the target)
       - row-count tiebreaker (empty tables aren't what the user means)
     """
     from datasources.models import SchemaTable
     from pgvector.django import CosineDistance
 
-    qs = SchemaTable.objects.select_related("datasource").prefetch_related("columns")
+    from django.db.models import Q
+    qs = SchemaTable.objects.select_related("datasource").prefetch_related("columns") \
+        .filter(datasource__is_active=True)
+    # Only sources this user may use (empty allow-list = open to everyone).
+    if user_id is not None:
+        qs = qs.filter(Q(datasource__allowed_users__isnull=True)
+                       | Q(datasource__allowed_users=user_id)).distinct()
     if datasource_ids:
         qs = qs.filter(datasource_id__in=datasource_ids)
 
@@ -173,10 +183,9 @@ def find_relevant_tables(
             for t in ranked:
                 sim = 1.0 - float(t.distance)
                 score = sim
-                if t.schema_name == "uploads":
-                    score += 0.15
                 if (t.row_count or 0) == 0:
-                    score -= 0.05
+                    score -= 0.05   # empty tables are rarely what's meant
+                t._score = round(score, 4)
                 scored.append((score, t))
             scored.sort(key=lambda x: -x[0])
             tables = _dedupe_upload_duplicates([t for _, t in scored])
@@ -198,8 +207,8 @@ def find_relevant_tables(
         hits = sum(1 for term in terms if term in f"{name_blob} {col_blob}")
         if hits == 0:
             continue
-        score = hits + (10 if t.schema_name == "uploads" else 0) \
-                - (2 if (t.row_count or 0) == 0 else 0)
+        score = hits - (2 if (t.row_count or 0) == 0 else 0)
+        t._score = float(score)
         scored.append((score, t))
     scored.sort(key=lambda x: (-x[0], -(x[1].row_count or 0)))
     tables = _dedupe_upload_duplicates([t for _, t in scored])
@@ -209,8 +218,8 @@ def find_relevant_tables(
 def _dedupe_upload_duplicates(tables: List[Any]) -> List[Any]:
     """Collapse re-uploads of the same file to a single table.
 
-    When a user re-uploads health_facilities_2.xlsx three times, we get
-    three tables: health_facilities_2_086fa4e4, _e19a3deb, _c369167c.
+    When a user re-uploads the same file three times, we get
+    three tables: <name>_<8 hex>, <name>_<8 hex>, <name>_<8 hex>.
     They have the same columns and (usually) the same rows. If we hand
     every copy to the LLM, it writes UNION ALL across all three, which
     duplicates every row. So we group by (datasource, upload_base_name)
@@ -252,4 +261,5 @@ def _serialise(tables) -> List[Dict[str, Any]]:
         "description": t.description,
         "row_count": t.row_count,
         "intelligence": t.intelligence,
+        "score": getattr(t, "_score", None),
     } for t in tables]

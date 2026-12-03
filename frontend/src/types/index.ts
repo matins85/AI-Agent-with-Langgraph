@@ -6,6 +6,7 @@ export type AgentEventType =
   | 'tool_call'
   | 'token'
   | 'approval_required'
+  | 'clarification'
   | 'complete'
   | 'error'
   | 'close'
@@ -57,7 +58,7 @@ export type AgentEvent =
   | TokenEvent
   | CompleteEvent
   | ApprovalRequiredEvent
-  | { type: 'open' | 'close' | 'error' | 'conversation'; [key: string]: any }
+  | { type: 'open' | 'close' | 'error' | 'conversation' | 'sources' | 'models_used' | 'clarification'; [key: string]: any }
 
 // ===== Domain models =====
 export interface User {

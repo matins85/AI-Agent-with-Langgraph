@@ -20,13 +20,21 @@ export interface StreamingMessage {
   finalMessageId?: string
 }
 
+export interface SelectedSources {
+  datasources: string[] | null
+  documents: string[] | null
+}
+
 interface ChatState {
   activeConversationId: string | null
   messages: Message[]
   streamingMessage: StreamingMessage | null
   abortController: AbortController | null
   showThinkingPanel: boolean
+  /** Sources the user limited the agent to. null = everything they may use. */
+  selectedSources: SelectedSources
 
+  setSelectedSources: (sel: SelectedSources) => void
   setActiveConversation: (id: string | null) => void
   setMessages: (messages: Message[]) => void
   appendMessage: (message: Message) => void
@@ -68,6 +76,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
   streamingMessage: null,
   abortController: null,
   showThinkingPanel: true,
+  selectedSources: { datasources: null, documents: null },
+  setSelectedSources: (sel) => set({ selectedSources: sel }),
 
   setActiveConversation: (id) => set({ activeConversationId: id, messages: [] }),
   setMessages: (messages) => set({ messages }),
@@ -183,6 +193,17 @@ export const useChatStore = create<ChatState>((set, get) => ({
       case 'models_used':
         sm.modelsUsed = ((event as any).items ?? []) as ModelUsed[]
         break
+
+      case 'clarification': {
+        // The agent needs the user to say what a word means. Options are
+        // real values from the data; the bubble renders them as buttons.
+        const ev = event as any
+        sm.attachments = [...sm.attachments, {
+          type: 'clarification', resolved: false,
+          term: ev.term, options: ev.options ?? [],
+        }]
+        break
+      }
 
       case 'approval_required':
         sm.pendingApprovals = [...sm.pendingApprovals, event as ApprovalEvent]

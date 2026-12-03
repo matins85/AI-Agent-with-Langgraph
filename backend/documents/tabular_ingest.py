@@ -283,7 +283,7 @@ def _register_schema(document, table_name: str, original_cols: List[str],
                      columns: List[Tuple[str, str]], row_count: int,
                      sample_rows: List[Dict[str, Any]] | None = None,
                      col_stats: Dict[str, Dict[str, Any]] | None = None,
-                     source_hash: str = "") -> None:
+                     source_hash: str = ""):
     """Create the SchemaTable + SchemaColumn rows the agent uses to
     find relevant tables. Points at the app's own Postgres via a
     special DataSource row that we create once and reuse."""
@@ -362,6 +362,7 @@ def _register_schema(document, table_name: str, original_cols: List[str],
             # the agent knows what values live in each column.
             statistics={**col_stats.get(sql_name, {}), "original_header": str(original)},
         )
+    return tbl
 
 
 # ----------------------------------------------------------------------

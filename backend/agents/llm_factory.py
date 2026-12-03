@@ -82,6 +82,14 @@ def get_llm_instance(model: LLMModel):
         # Omitting max_tokens lets the model use its full available budget.
         if cap is not None:
             kwargs["max_tokens"] = cap
+        # Fail fast instead of silently waiting through long retry backoffs.
+        kwargs["timeout"] = float(getattr(settings, "AGENT_LLM_TIMEOUT_S", 45))
+        kwargs["max_retries"] = int(getattr(settings, "AGENT_LLM_MAX_RETRIES", 1))
+        # Optional reasoning effort per role for reasoning models, e.g.
+        # AGENT_REASONING_EFFORT="reasoning:low,sql:medium". Empty = off.
+        effort = _reasoning_effort_for(model.role)
+        if effort:
+            kwargs["reasoning_effort"] = effort
         return ChatOpenAI(**kwargs)
     if model.provider == LLMProvider.ANTHROPIC:
         from langchain_anthropic import ChatAnthropic
@@ -212,3 +220,13 @@ def prewarm_models() -> None:
         except Exception as e:
             log.warning("prewarm: %s failed (%s) — user's first request "
                         "may pay the cold-start cost", m.name, e)
+
+
+def _reasoning_effort_for(role: str) -> str:
+    raw = str(getattr(settings, "AGENT_REASONING_EFFORT", "") or "")
+    for part in raw.split(","):
+        if ":" in part:
+            r, e = (x.strip() for x in part.split(":", 1))
+            if r == str(role) and e:
+                return e
+    return ""

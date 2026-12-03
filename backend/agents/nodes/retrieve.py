@@ -7,6 +7,29 @@ from agents.rag.hybrid import hybrid_retrieve
 from agents.rag.sql import execute_sql, generate_sql
 
 
+def _settle_sources(executed: list, question: str):
+    """When a query ran on more than one candidate source (they were too
+    close to call), keep the one that actually has the data. If several
+    return different data, ask the user which source they mean."""
+    if len({str((e["plan"] or {}).get("datasource_id")) for e in executed}) <= 1:
+        return executed, None
+    with_rows = [e for e in executed if (e["result"] or {}).get("rows")]
+    if len(with_rows) == 1:
+        return with_rows, None
+    if not with_rows:
+        best = min(executed, key=lambda e: (e["plan"] or {}).get("source_rank", 0))
+        return [best], None
+    first = with_rows[0]["result"].get("rows")
+    if all(e["result"].get("rows") == first for e in with_rows[1:]):
+        return [with_rows[0]], None
+    names = {}
+    for e in with_rows:
+        p = e["plan"] or {}
+        names[p.get("datasource_name") or str(p.get("datasource_id"))] = str(p.get("datasource_id"))
+    return [], {"kind": "source", "term": None, "options": list(names.keys()),
+                "source_ids": names, "column_id": None, "label": ""}
+
+
 def _run_sql_with_recovery(
     item: Dict[str, Any], question: str, s: Dict[str, Any]
 ) -> Dict[str, Any]:
@@ -20,7 +43,11 @@ def _run_sql_with_recovery(
        upload table that predates our row-id feature). We regenerate
        with a hint telling the LLM to avoid that column.
     """
+    import time as _t
+    _t0 = _t.monotonic()
     result = execute_sql(item["datasource_id"], item["sql"], limit=10000)
+    print(f"[timing]   run query            {int((_t.monotonic()-_t0)*1000):>6d} ms "
+          f"({result.get('rowcount')} rows)", flush=True)
 
     if result.get("stale_tables"):
         # One-shot repair. The old few-shot that caused the dead
@@ -109,14 +136,24 @@ def retrieve(state: Dict[str, Any]) -> Dict[str, Any]:
     def _work(s):
         question = s.get("reformulated_message") or s.get("raw_message", "")
         user_id = s.get("user_id")
-        plan = hybrid_retrieve(question, user_id=user_id)
+        from agents.rag.source_choice import previous_source
+        plan = hybrid_retrieve(
+            question, user_id=user_id,
+            datasource_ids=s.get("datasource_ids"),
+            document_ids=s.get("document_ids"),
+            prefer_ds_id=previous_source(s.get("conversation_id"), s.get("message_id")),
+        )
         emit_tool_call(s, "hybrid_rag", {"question": question}, {"strategy": plan["strategy"]})
 
         # For each sql_plan, execute it if the operation is SELECT
         executed: list = []
+        clarification = None
         for ctx in plan.get("contexts", []):
             if ctx["kind"] == "sql_plan":
                 for idx, item in enumerate(ctx["items"]):
+                    if item.get("needs_clarification"):
+                        clarification = item
+                        continue
                     if (not item.get("success") and not item.get("no_query_needed")
                             and item.get("error")):
                         # Writing the query itself failed: one retry with the reason.
@@ -129,6 +166,9 @@ def retrieve(state: Dict[str, Any]) -> Dict[str, Any]:
                         emit_tool_call(s, "sql_regenerate_after_failure",
                                        {"error": str(item.get("error"))[:200]},
                                        {"success": again.get("success")})
+                        if again.get("needs_clarification"):
+                            clarification = again
+                            continue
                         if again.get("success"):
                             ctx["items"][idx] = item = again
                     if item.get("success") and item.get("operation") == "select":
@@ -138,6 +178,9 @@ def retrieve(state: Dict[str, Any]) -> Dict[str, Any]:
                         # against runaway memory, not at one that artificially
                         # chops legitimate list results.
                         result = _run_sql_with_recovery(item, question, s)
+                        if result.get("needs_clarification"):
+                            clarification = result["clarification"]
+                            continue
                         emit_tool_call(s, "sql_execute",
                                        {"datasource": item.get("datasource_name"),
                                         "sql": item["sql"]},
@@ -145,11 +188,22 @@ def retrieve(state: Dict[str, Any]) -> Dict[str, Any]:
                                         "truncated": result.get("truncated")})
                         executed.append({"plan": item, "result": result})
 
-        return {
+        executed, source_question = _settle_sources(executed, question)
+        if source_question and not clarification:
+            clarification = source_question
+
+        out = {
             "rag_strategy": plan["strategy"],
             "retrieved_context": plan["contexts"],
             "executed_queries": executed,
         }
+        if clarification and not any((e["result"] or {}).get("rows") for e in executed):
+            out["value_clarification"] = {
+                k: clarification.get(k)
+                for k in ("kind", "term", "column_id", "column", "label", "options", "source_ids")
+            }
+            out["value_clarification"]["question"] = question
+        return out
 
     return run_node("retrieve",
                     "Fetching relevant context",

@@ -7,6 +7,7 @@ access lives here. Credentials are encrypted at rest. Schema metadata
 the schema_intelligence pipeline.
 """
 import uuid
+from django.conf import settings
 from django.db import models
 from pgvector.django import VectorField
 from common.fields import EncryptedCharField, EncryptedTextField
@@ -289,3 +290,27 @@ class DataSourceGotcha(models.Model):
         db_table = "datasources_gotcha"
         ordering = ["-created_at"]
 
+
+
+class ValueAlias(models.Model):
+    """A word users use for one or more real values in a column, confirmed
+    by a user answering a clarification question or set by an admin.
+    Example: alias 'p' -> values ['Pending'] on a status column."""
+    column = models.ForeignKey(
+        SchemaColumn, on_delete=models.CASCADE, related_name="aliases",
+    )
+    alias = models.TextField(help_text="The word as users say it (lower-cased).")
+    values = models.JSONField(default=list, help_text="Real stored values it means.")
+    source = models.CharField(max_length=16, default="user")
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True, blank=True, on_delete=models.SET_NULL, related_name="+",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "datasources_value_alias"
+        unique_together = [("column", "alias")]
+
+    def __str__(self):
+        return f"{self.alias} -> {self.values}"

@@ -215,6 +215,13 @@ def generate_sql(
     examples = _find_similar_learned_queries(question, datasource.id)
     prompt = _build_sql_prompt(
         question, datasource, schema_context, mode, exhaustive, examples)
+    try:
+        from datasources.value_hints import aliases_block
+        confirmed = aliases_block([t["table_id"] for t in tables])
+    except Exception:
+        logger.debug("confirmed meanings skipped", exc_info=True)
+        confirmed = ""
+    prompt += "\n" + (confirmed + "\n" if confirmed else "") + _VALUE_RULES
     if feedback:
         prompt += (
             "\nYour previous attempt did not work:\n"
@@ -242,6 +249,16 @@ def generate_sql(
     sql = _extract_sql(raw)
     if not sql:
         return {"success": False, "error": "LLM produced no SQL", "raw": raw[:1000]}
+
+    table_ids = [t["table_id"] for t in tables]
+    if sql.lstrip().upper().startswith("CLARIFY"):
+        clar = _parse_clarify(sql, table_ids)
+        if clar:
+            clar.update(success=False, needs_clarification=True,
+                        datasource_id=str(datasource.id), table_ids=table_ids)
+            return clar
+        return {"success": False, "error": "The model asked for clarification but "
+                "gave no usable details.", "raw": raw[:500]}
 
     # The LLM signalled that this question doesn't actually need SQL
     # (e.g. "how do I delete a document?" is a UI how-to, not a query).
@@ -281,6 +298,7 @@ def generate_sql(
         "datasource_name": datasource.name,
         "operation": operation,
         "tables_used": [f"{t['schema']}.{t['table']}" if t["schema"] else t["table"] for t in tables],
+        "table_ids": table_ids,
         "exhaustive": exhaustive,
     }
 
@@ -467,7 +485,7 @@ def _fetch_columns(table_id: int) -> List[Dict[str, Any]]:
     return list(
         SchemaColumn.objects
         .filter(table_id=table_id)
-        .values("name", "data_type", "is_nullable", "is_primary_key",
+        .values("id", "name", "data_type", "is_nullable", "is_primary_key",
                 "is_foreign_key", "foreign_key_ref", "description",
                 "statistics")
     )
@@ -632,3 +650,48 @@ def _classify_operation(sql: str) -> str:
     if stripped.startswith("SELECT") or stripped.startswith("WITH"):
         return "select"
     return "other"
+
+
+_VALUE_RULES = """
+Understanding the user:
+- Work out what the user means from the schema descriptions, the column
+  meanings, the listed sample values/value shares and any confirmed meanings.
+  Users often use short forms, abbreviations or other spellings: map them to
+  the stored values (include every stored variant that means the same thing,
+  with IN (...)). For free-text/name columns, a case-insensitive partial
+  match (ILIKE '%...%' or LOWER(...) LIKE ...) is fine.
+- Do NOT guess when you genuinely can't tell what a word refers to (it fits
+  none of the known values/columns, or fits several different things).
+  Instead reply inside the code fence with exactly:
+  CLARIFY {"term": "<the user's word>", "column": "<column name>", "options": ["<likely value>", ...]}
+  listing up to 8 likely values taken from the schema above.
+"""
+
+
+def _parse_clarify(text: str, table_ids: List[int]) -> Optional[Dict[str, Any]]:
+    """Turn the model's CLARIFY reply into a question with options taken
+    from the column's known values."""
+    import re as _re
+    from datasources.models import SchemaColumn
+    from datasources.value_hints import closest_values, column_label, known_values
+    m = _re.search(r"\{.*\}", text, flags=_re.S)
+    if not m:
+        return None
+    try:
+        data = json.loads(m.group(0))
+    except Exception:
+        return None
+    term = str(data.get("term") or "").strip()
+    col_name = str(data.get("column") or "").strip().split(".")[-1].strip('"`')
+    col = SchemaColumn.objects.filter(table_id__in=table_ids, name__iexact=col_name) \
+        .select_related("table").first()
+    if not term:
+        return None
+    if col is None:
+        # No identifiable column: still ask, without options.
+        return {"term": term, "column_id": None, "column": "", "label": "", "options": []}
+    known = known_values(col)
+    proposed = [str(o) for o in (data.get("options") or [])]
+    options = [o for o in proposed if o in known] or closest_values(term, known) or proposed
+    return {"term": term, "column_id": col.id, "column": col.name,
+            "label": column_label(col), "options": options[:8]}
