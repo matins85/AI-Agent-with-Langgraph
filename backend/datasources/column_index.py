@@ -2,7 +2,7 @@
 
 A column's fingerprint is built from its name, its table, the meaning
 written by schema enrichment, and real example values. That lets an idea
-in a question ("creator category", "auction success") find the column
+in a question find the column
 that holds it even when the column is named something else — the match
 can come from the meaning or from the values themselves.
 

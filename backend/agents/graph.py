@@ -108,7 +108,7 @@ Answering comparisons, rankings and "which is best" questions:
 Identifiers:
 - Never show internal ids or codes (long strings of letters and digits,
   hashes, uuids). Use the readable name from the data. If the data only
-  gives an id, describe the item instead (e.g. "one account") and say a
+  gives an id, describe it in general terms (e.g. "one of the records") and say a
   readable name isn't available.
 
 Grounding rules (non-negotiable):
