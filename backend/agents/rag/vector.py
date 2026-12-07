@@ -168,51 +168,66 @@ def find_relevant_tables(
     if datasource_ids:
         qs = qs.filter(datasource_id__in=datasource_ids)
 
-    # Try semantic path first.
-    has_embeddings = qs.filter(embedding__isnull=False).exists()
-    if has_embeddings:
+    # Tables are matched by meaning (embedding). Tables that have no
+    # embedding yet (new source still syncing, or embedding failed) are
+    # matched by words instead and still compete — they must never be
+    # invisible. Missing embeddings are queued for repair.
+    import logging as _logging
+    _log = _logging.getLogger(__name__)
+    scored: List[Any] = []
+    embedded = qs.filter(embedding__isnull=False)
+    if embedded.exists():
         try:
             from agents.llm_factory import get_embedding_model
             qvec = get_embedding_model().embed_query(query)
-            ranked = (
-                qs.filter(embedding__isnull=False)
-                .annotate(distance=CosineDistance("embedding", qvec))
-                .order_by("distance")[: limit * 4]
-            )
-            scored = []
-            for t in ranked:
-                sim = 1.0 - float(t.distance)
-                score = sim
+            for t in (embedded.annotate(distance=CosineDistance("embedding", qvec))
+                      .order_by("distance")[: limit * 4]):
+                score = 1.0 - float(t.distance)
                 if (t.row_count or 0) == 0:
                     score -= 0.05   # empty tables are rarely what's meant
                 t._score = round(score, 4)
                 scored.append((score, t))
-            scored.sort(key=lambda x: -x[0])
-            tables = _dedupe_upload_duplicates([t for _, t in scored])
-            tables = tables[:limit]
-            if tables:
-                return _serialise(tables)
-        except Exception as exc:
-            # Fall through to keyword fallback on any embedding failure
-            pass
+        except Exception:
+            _log.warning("Semantic table search failed; using word matching", exc_info=True)
+            embedded = qs.none()
 
-    # Keyword fallback — used until embeddings exist.
-    terms = [t.lower() for t in query.split() if len(t) > 2]
-    if not terms:
-        return []
-    scored: List[Any] = []
-    for t in qs:
-        name_blob = f"{t.table_name} {t.description or ''}".lower()
-        col_blob = " ".join(c.name.lower() for c in t.columns.all())
-        hits = sum(1 for term in terms if term in f"{name_blob} {col_blob}")
-        if hits == 0:
-            continue
-        score = hits - (2 if (t.row_count or 0) == 0 else 0)
-        t._score = float(score)
-        scored.append((score, t))
+    missing = qs.filter(embedding__isnull=True) if scored else qs
+    missing_list = list(missing[:500])
+    if missing_list:
+        _queue_embedding_repair([t.datasource_id for t in missing_list if t.embedding is None])
+        terms = {w for w in re.findall(r"\w+", query.lower()) if len(w) > 2}
+        if terms:
+            for t in missing_list:
+                blob = " ".join([t.table_name, t.description or ""]
+                                + [c.name for c in t.columns.all()]
+                                + [c.description or "" for c in t.columns.all()]).lower()
+                words = set(re.findall(r"\w+", blob.replace("_", " "))) | set(re.findall(r"\w+", blob))
+                hits = len(terms & words)
+                if hits == 0:
+                    continue
+                # Scale to the same 0..1 range as similarity so both kinds compete.
+                score = 0.35 + 0.5 * hits / len(terms)
+                if (t.row_count or 0) == 0:
+                    score -= 0.05
+                t._score = round(score, 4)
+                scored.append((score, t))
+
     scored.sort(key=lambda x: (-x[0], -(x[1].row_count or 0)))
     tables = _dedupe_upload_duplicates([t for _, t in scored])
     return _serialise(tables[:limit])
+
+
+def _queue_embedding_repair(datasource_ids) -> None:
+    """Ask the background worker to embed tables that have no embedding.
+    At most once every few minutes per source."""
+    try:
+        from django.core.cache import cache
+        from datasources.tasks import embed_missing_tables
+        for ds_id in set(str(d) for d in datasource_ids):
+            if cache.add(f"embed-repair:{ds_id}", 1, timeout=300):
+                embed_missing_tables.delay(ds_id)
+    except Exception:
+        pass
 
 
 def _dedupe_upload_duplicates(tables: List[Any]) -> List[Any]:

@@ -264,6 +264,9 @@ def hybrid_retrieve(
             print(f"[hybrid WARN] find_relevant_tables failed: {e}", flush=True)
     ranked = rank_sources(question, relevant_tables, prefer_ds_id=prefer_ds_id)
     candidates = sources_to_try(ranked)
+    from django.conf import settings as _s
+    if not getattr(_s, "AGENT_SOURCE_COMPARE", True):
+        candidates = candidates[:1]   # small provider limits: never two queries at once
     print(f"[timing]   match tables         {int((_tt.monotonic()-_tm)*1000):>6d} ms", flush=True)
     if ranked:
         print("[hybrid] sources: " + "; ".join(

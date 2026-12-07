@@ -429,6 +429,10 @@ def _budget_context(context_blob: str, model, system_prompt: str,
     overhead = (_estimate_tokens(system_prompt) + _estimate_tokens(question)
                 + reserve_response + 256)  # 256 = framing + safety margin
     budget = max(window - overhead, window // 4)
+    # Hosted models can also have a per-minute token limit far below their
+    # window (e.g. 8,000 on some plans): cap the whole prompt to that.
+    cap = int(getattr(settings, "AGENT_ANSWER_PROMPT_MAX_TOKENS", 5000))
+    budget = max(min(budget, cap - (overhead - reserve_response)), 500)
 
     if _estimate_tokens(context_blob) <= budget:
         return context_blob

@@ -122,3 +122,23 @@ def test_connection(datasource_id):
     ds.last_connection_status = "ok" if result.get("success") else "failed"
     ds.save(update_fields=["last_connection_test", "last_connection_status"])
     return result
+
+
+
+@shared_task
+def embed_missing_tables(datasource_id):
+    """Create the meaning embedding for tables that don't have one, so the
+    agent can match questions to them."""
+    from .introspection.runner import _embed_table_text
+    done, failed = 0, 0
+    for t in SchemaTable.objects.filter(datasource_id=datasource_id, embedding__isnull=True):
+        try:
+            cols = list(t.columns.values_list("name", flat=True))
+            t.embedding = _embed_table_text(t.table_name, t.description or "", cols)
+            t.save(update_fields=["embedding"])
+            done += 1
+        except Exception:
+            failed += 1
+            logger.warning("Embedding table %s.%s failed", t.schema_name, t.table_name, exc_info=True)
+    logger.info("embed_missing_tables %s: %d embedded, %d failed", datasource_id, done, failed)
+    return {"embedded": done, "failed": failed}

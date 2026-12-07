@@ -211,40 +211,72 @@ def generate_sql(
     except DataSource.DoesNotExist:
         return {"success": False, "error": "Data source gone"}
 
-    schema_context = _render_schema_context(tables)
+    from agents.llm_factory import get_llm_for_role
+    from llm_models.models import LLMRole
+    try:
+        model, llm = get_llm_for_role(LLMRole.SQL)
+    except RuntimeError:
+        # Fall back to the reasoning model if no dedicated SQL model exists
+        model, llm = get_llm_for_role(LLMRole.REASONING)
+
     examples = _find_similar_learned_queries(question, datasource.id)
-    prompt = _build_sql_prompt(
-        question, datasource, schema_context, mode, exhaustive, examples)
     try:
         from datasources.value_hints import aliases_block
         confirmed = aliases_block([t["table_id"] for t in tables])
     except Exception:
         logger.debug("confirmed meanings skipped", exc_info=True)
         confirmed = ""
-    prompt += "\n" + (confirmed + "\n" if confirmed else "") + _VALUE_RULES
-    if feedback:
-        prompt += (
-            "\nYour previous attempt did not work:\n"
-            f"{feedback}\n"
-            "Write a corrected query. Check every column name against the "
-            "schema and every literal value against the listed values/samples "
-            "(match spelling and case, or compare case-insensitively).\n"
-        )
 
-    from agents.llm_factory import get_llm_for_role
-    from llm_models.models import LLMRole
-    try:
-        _, llm = get_llm_for_role(LLMRole.SQL)
-    except RuntimeError:
-        # Fall back to the reasoning model if no dedicated SQL model exists
-        _, llm = get_llm_for_role(LLMRole.REASONING)
+    def _assemble(tbls, compact, n_examples):
+        p = _build_sql_prompt(question, datasource, _render_schema_context(tbls, compact=compact),
+                              mode, exhaustive, examples[:n_examples])
+        p += "\n" + (confirmed + "\n" if confirmed else "") + _VALUE_RULES
+        if feedback:
+            p += (
+                "\nYour previous attempt did not work:\n"
+                f"{feedback}\n"
+                "Write a corrected query. Check every column name against the "
+                "schema and every literal value against the listed values/samples "
+                "(match spelling and case, or compare case-insensitively).\n"
+            )
+        return p
+
+    def _fit(budget):
+        """Largest prompt within budget: full detail first, then fewer
+        tables (least relevant dropped first), then compact descriptions."""
+        for compact, n_ex in ((False, 3), (True, 1)):
+            for n in range(len(tables), 0, -1):
+                p = _assemble(tables[:n], compact, n_ex)
+                if _tokens(p) <= budget:
+                    return p, tables[:n]
+        p = _assemble(tables[:1], True, 0)
+        return _truncate_tokens(p, budget), tables[:1]
+
+    budget = _sql_prompt_budget(model)
+    prompt, used_tables = _fit(budget)
+    if len(used_tables) < len(tables) or _tokens(prompt) > 0.9 * budget:
+        print(f"[sql] prompt fitted to ~{_tokens(prompt)} tokens "
+              f"(budget {budget}, tables {len(used_tables)}/{len(tables)})", flush=True)
+    tables = used_tables
 
     try:
         response = llm.invoke(prompt)
         raw = response.content if hasattr(response, "content") else str(response)
     except Exception as exc:
-        logger.exception("SQL generation failed")
-        return {"success": False, "error": f"LLM call failed: {exc}"}
+        if _is_too_large(exc):
+            prompt, tables = _fit(max(budget // 2, 1000))
+            print(f"[sql] provider said prompt too large; retrying with ~{_tokens(prompt)} tokens",
+                  flush=True)
+            try:
+                response = llm.invoke(prompt)
+                raw = response.content if hasattr(response, "content") else str(response)
+            except Exception as exc2:
+                logger.exception("SQL generation failed after shrinking prompt")
+                return {"success": False, "error": _friendly_llm_error(exc2),
+                        "rate_limited": _is_too_large(exc2)}
+        else:
+            logger.exception("SQL generation failed")
+            return {"success": False, "error": _friendly_llm_error(exc)}
 
     sql = _extract_sql(raw)
     if not sql:
@@ -418,8 +450,50 @@ def _extract_missing_column(error_text: str) -> Optional[str]:
 # ======================================================================
 # Prompt construction
 # ======================================================================
-def _render_schema_context(tables: List[Dict[str, Any]]) -> str:
-    """Turn Schema Intelligence into a compact prompt chunk."""
+# ----------------------------------------------------------------------
+# Prompt size control (hosted models can have small per-minute limits)
+# ----------------------------------------------------------------------
+def _tokens(text: str) -> int:
+    try:
+        import tiktoken
+        return len(tiktoken.get_encoding("cl100k_base").encode(text or ""))
+    except Exception:
+        return int(len(text or "") / 3.5) + 1
+
+
+def _truncate_tokens(text: str, budget: int) -> str:
+    while _tokens(text) > budget and len(text) > 500:
+        text = text[: int(len(text) * 0.9)]
+    return text
+
+
+def _sql_prompt_budget(model) -> int:
+    """Max prompt tokens for query writing: the configured cap, and never
+    more than the model's own window minus room for its reply."""
+    cap = int(getattr(settings, "AGENT_SQL_PROMPT_MAX_TOKENS", 5000))
+    window = getattr(model, "context_window", None) or 0
+    if window:
+        cap = min(cap, max(window - 1024, 1000))
+    return cap
+
+
+def _is_too_large(exc: Exception) -> bool:
+    code = getattr(exc, "status_code", None) or getattr(getattr(exc, "response", None), "status_code", None)
+    return code in (413, 429) or "413" in str(exc)[:40]
+
+
+def _friendly_llm_error(exc: Exception) -> str:
+    code = getattr(exc, "status_code", None) or getattr(getattr(exc, "response", None), "status_code", None)
+    if code in (413, 429):
+        return ("The AI provider's usage limit was reached for now. Please try again "
+                "in a minute.")
+    return f"LLM call failed: {str(exc)[:200]}"
+
+
+def _render_schema_context(tables: List[Dict[str, Any]], compact: bool = False) -> str:
+    """Turn Schema Intelligence into a prompt chunk. `compact` keeps what
+    matters most (columns, meanings, example values, a few pitfalls) and
+    drops the rest, for models with tight token limits."""
     parts = []
     for t in tables:
         table_name = f"{t['schema']}.{t['table']}" if t["schema"] else t["table"]
@@ -438,11 +512,18 @@ def _render_schema_context(tables: List[Dict[str, Any]]) -> str:
             flag_str = f" [{', '.join(flags)}]" if flags else ""
             lines.append(f"    - {c['name']} {c['data_type']}{flag_str}")
             if c.get("description"):
-                lines.append(f"        # {c['description']}")
+                d = c["description"]
+                lines.append(f"        # {d[:90] if compact else d}")
             # Surface column statistics so the LLM writes smarter WHERE
             # clauses: null rate, distinct count, sample values, min/max.
             stats = c.get("statistics") or {}
             hints = []
+            if compact:
+                vals = list((stats.get("distribution") or {}).keys())[:10] \
+                    or list(stats.get("sample_values") or [])[:4]
+                if vals:
+                    lines.append("        # values: " + ", ".join(repr(v) for v in vals))
+                continue
             if stats.get("distinct_count") is not None:
                 hints.append(f"distinct={stats['distinct_count']}")
             if stats.get("null_percentage") is not None:
@@ -462,8 +543,11 @@ def _render_schema_context(tables: List[Dict[str, Any]]) -> str:
 
         if intel.get("gotchas"):
             lines.append("  GOTCHAS (apply these):")
-            for g in intel["gotchas"]:
+            for g in (intel["gotchas"][:3] if compact else intel["gotchas"]):
                 lines.append(f"    ⚠ {g}")
+        if compact:
+            parts.append("\n".join(lines))
+            continue
 
         if intel.get("sample_queries"):
             lines.append("  Sample questions + proven SQL:")

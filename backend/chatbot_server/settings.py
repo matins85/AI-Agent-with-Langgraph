@@ -447,3 +447,10 @@ CLARIFY_REPLY_MAX_WORDS = int(os.environ.get("CLARIFY_REPLY_MAX_WORDS", "8"))
 AGENT_SOURCE_MARGIN = float(os.environ.get("AGENT_SOURCE_MARGIN", "0.04"))
 AGENT_SOURCE_NAME_BONUS = float(os.environ.get("AGENT_SOURCE_NAME_BONUS", "0.3"))
 AGENT_SOURCE_FOLLOWUP_BONUS = float(os.environ.get("AGENT_SOURCE_FOLLOWUP_BONUS", "0.05"))
+# Prompt size caps (tokens). Keep under your provider's per-minute limit
+# (Groq on_demand gpt-oss-120b: 8,000 TPM). Raise these on a bigger plan.
+AGENT_SQL_PROMPT_MAX_TOKENS = int(os.environ.get("AGENT_SQL_PROMPT_MAX_TOKENS", "5000"))
+AGENT_ANSWER_PROMPT_MAX_TOKENS = int(os.environ.get("AGENT_ANSWER_PROMPT_MAX_TOKENS", "5000"))
+# When two data sources are equally likely, query both and keep the one with
+# data. Doubles query-writing tokens for those questions; turn off on small plans.
+AGENT_SOURCE_COMPARE = os.environ.get("AGENT_SOURCE_COMPARE", "1") == "1"

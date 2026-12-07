@@ -155,7 +155,7 @@ def retrieve(state: Dict[str, Any]) -> Dict[str, Any]:
                         clarification = item
                         continue
                     if (not item.get("success") and not item.get("no_query_needed")
-                            and item.get("error")):
+                            and not item.get("rate_limited") and item.get("error")):
                         # Writing the query itself failed: one retry with the reason.
                         again = generate_sql(
                             question, mode="read",
