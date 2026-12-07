@@ -454,3 +454,7 @@ AGENT_ANSWER_PROMPT_MAX_TOKENS = int(os.environ.get("AGENT_ANSWER_PROMPT_MAX_TOK
 # When two data sources are equally likely, query both and keep the one with
 # data. Doubles query-writing tokens for those questions; turn off on small plans.
 AGENT_SOURCE_COMPARE = os.environ.get("AGENT_SOURCE_COMPARE", "1") == "1"
+# Question understanding: how many earlier messages it reads, and its reply cap
+# (generous, because "thinking" models reason before writing the JSON).
+AGENT_HISTORY_TURNS = int(os.environ.get("AGENT_HISTORY_TURNS", "6"))
+AGENT_ROUTING_MAX_TOKENS = int(os.environ.get("AGENT_ROUTING_MAX_TOKENS", "700"))

@@ -239,6 +239,11 @@ class SchemaColumn(models.Model):
         help_text="Profile data: min/max/mean/median/distinct_count/null_percentage. "
                   "Refreshed nightly by the profiling job.",
     )
+    embedding = VectorField(
+        dimensions=768, null=True, blank=True,
+        help_text="Meaning fingerprint of this column (name, meaning and real "
+                  "example values) used to map ideas in a question to columns.",
+    )
     gotchas = models.JSONField(
         default=list, blank=True,
         help_text="Column-level notes the agent should always apply. "

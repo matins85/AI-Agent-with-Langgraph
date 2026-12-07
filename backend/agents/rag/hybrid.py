@@ -11,7 +11,7 @@ import logging
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional
 
-from .vector import vector_retrieve, find_relevant_tables
+from .vector import vector_retrieve, find_relevant_tables, find_tables_and_concepts
 from .sql import generate_sql
 
 log = logging.getLogger(__name__)
@@ -214,6 +214,8 @@ def _plan_sql(
     question: str,
     datasource_ids: Optional[List[str]],
     relevant_tables: List[Dict[str, Any]],
+    question_plan: Optional[Dict[str, Any]] = None,
+    concept_map: Optional[List[Dict[str, Any]]] = None,
 ) -> Optional[Dict[str, Any]]:
     try:
         try:
@@ -222,6 +224,8 @@ def _plan_sql(
                 datasource_ids=datasource_ids,
                 mode="read",
                 tables=relevant_tables,
+                question_plan=question_plan,
+                concept_map=concept_map,
             )
         except TypeError:
             return generate_sql(question, datasource_ids=datasource_ids, mode="read")
@@ -237,6 +241,7 @@ def hybrid_retrieve(
     datasource_ids: Optional[List[str]] = None,
     document_ids: Optional[List[str]] = None,
     prefer_ds_id: Optional[str] = None,
+    question_plan: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Retrieve from the sources the user has (or picked), in parallel.
 
@@ -255,11 +260,16 @@ def hybrid_retrieve(
 
     _tm = _tt.monotonic()
     relevant_tables: List[Dict[str, Any]] = []
+    concept_map: List[Dict[str, Any]] = []
     if has_ds:
         try:
-            relevant_tables = find_relevant_tables(
-                question, datasource_ids=datasource_ids, limit=8, user_id=user_id
-            ) or []
+            qp = question_plan or {}
+            relevant_tables, concept_map = find_tables_and_concepts(
+                question, datasource_ids=datasource_ids, limit=8, user_id=user_id,
+                subjects=qp.get("subjects") or [],
+                ideas=(qp.get("filters") or []) + ([qp["measure"]] if qp.get("measure") else []),
+            )
+            relevant_tables = relevant_tables or []
         except Exception as e:
             print(f"[hybrid WARN] find_relevant_tables failed: {e}", flush=True)
     ranked = rank_sources(question, relevant_tables, prefer_ds_id=prefer_ds_id)
@@ -278,7 +288,8 @@ def hybrid_retrieve(
 
     with ThreadPoolExecutor(max_workers=3) as pool:
         doc_job = pool.submit(_retrieve_docs, question, user_id, document_ids) if has_docs else None
-        sql_jobs = [(c, pool.submit(_plan_sql, question, [c["datasource_id"]], c["tables"][:5]))
+        sql_jobs = [(c, pool.submit(_plan_sql, question, [c["datasource_id"]], c["tables"][:6],
+                                    question_plan, concept_map))
                     for c in candidates]
         _t0 = _tt.monotonic()
         if doc_job is not None:

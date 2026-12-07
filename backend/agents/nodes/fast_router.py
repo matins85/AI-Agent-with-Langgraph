@@ -45,17 +45,23 @@ def _invoke_with_timeout(llm, prompt, timeout_s):
     return _ROUTER_POOL.submit(llm.invoke, prompt).result(timeout=timeout_s)
 
 
-PROMPT = """You classify messages for a data agent. Respond with JSON only.
+PROMPT = """You read messages for a data agent and work out what the user wants.
+Respond with JSON only.
 
-Conversation history (most recent last):
+Conversation so far (most recent last):
 {history}
-
+{previous}
 User message: "{message}"
 
 Return:
 {{
   "intent": "read" | "analytics" | "mutation" | "chitchat" | "clarify",
-  "reformulated": "<expand pronouns, fix typos, otherwise keep original>",
+  "reformulated": "<the message as a complete, standalone question>",
+  "subjects": ["<each distinct thing/kind of record the question involves>"],
+  "filters": ["<each condition the user put on the data, in plain words>"],
+  "measure": "<what to return or calculate, in plain words>",
+  "breakdown": "<what the results should be grouped or compared by, in the user's words, or empty>",
+  "builds_on_previous": true | false,
   "confidence": <0.0-1.0>
 }}
 
@@ -64,16 +70,25 @@ Intents:
 - analytics: aggregates, counts, trends, comparisons, rankings, charts
 - mutation: changing stored data — adding, editing, or removing records
 - chitchat: greeting, small talk, or a meta question about the agent itself
-- clarify: too vague or ambiguous to act on
+- clarify: too vague or ambiguous to act on even with the conversation
 
 Rules:
-- Judge intent from meaning, not from specific trigger words. A request
-  phrased politely or indirectly still counts ("could you get rid of the
-  old record" is a mutation; "what's our headcount" is analytics).
-- Copy the original into "reformulated" if the message is already clear;
-  otherwise expand pronouns using the history and fix obvious typos.
-- For chitchat, confidence = 1.0 and reformulated = the original message.
-- confidence < 0.6 means the user must clarify before you can act.
+- Judge from meaning, not from specific trigger words.
+- "reformulated" must make sense on its own: replace references to earlier
+  turns ("those", "them", "that one", "the second", "same but ...") with
+  what they refer to, using the conversation and the previous answer. Fix
+  obvious typos. Keep the user's own terms for things.
+- "subjects": list every separate thing involved, so each can be looked up
+  (a question that links three different kinds of records has three
+  subjects). Use the user's words.
+- "breakdown": when the user compares or ranks GROUPS or KINDS of something,
+  name the grouping exactly as they did (not the individual records inside
+  those groups). Empty when nothing is being compared.
+- "builds_on_previous": true when the message narrows, extends or reuses
+  the previous answer's results.
+- For chitchat: confidence = 1.0, reformulated = the original, empty lists.
+- confidence < 0.6 only when the request can't be understood even with the
+  conversation.
 - JSON only, no prose."""
 
 _VALID_INTENTS = {"read", "analytics", "mutation", "chitchat", "clarify"}
@@ -92,22 +107,30 @@ def fast_router(state: Dict[str, Any]) -> Dict[str, Any]:
                 "reformulation_confidence": 0.0,
             }
 
-        history = s.get("history") or []
+        from django.conf import settings
+        turns = int(getattr(settings, "AGENT_HISTORY_TURNS", 6))
+        history = [h for h in (s.get("history") or [])]
+        if history and history[-1].get("role") == "user" and history[-1].get("content") == msg:
+            history = history[:-1]   # the current message is passed separately
         transcript = "\n".join(
-            f"  {h['role']}: {h['content'][:200]}" for h in history[-4:]
+            f"  {h['role']}: {_clip(h.get('content') or '', 500 if h['role'] == 'user' else 700)}"
+            for h in history[-turns:]
         ) or "  (empty)"
+        prev = _previous_answer(s.get("conversation_id"), s.get("message_id"))
+        previous_block = ""
+        if prev:
+            previous_block = (
+                "\nThe previous answer was based on this data lookup "
+                f"(source: {prev['source']}; tables: {', '.join(prev['tables']) or '-'}; "
+                f"rows found: {prev['rows']}).\n"
+                f"Lookup used: {_clip(prev['query'], 600)}\n"
+            )
 
         try:
             from agents.llm_factory import get_llm_for_role
             from llm_models.models import LLMRole
             _, llm = get_llm_for_role(LLMRole.ROUTING)
-            # Shrink the output budget — this is a tiny JSON, not an essay.
-            for attr in ("num_predict", "max_tokens", "max_output_tokens"):
-                if hasattr(llm, attr):
-                    try:
-                        setattr(llm, attr, 120)
-                    except Exception:
-                        pass
+            llm = _with_output_cap(llm, int(getattr(settings, "AGENT_ROUTING_MAX_TOKENS", 700)))
         except RuntimeError:
             # No model available — treat as a plain read so the pipeline
             # can still try to answer rather than dead-ending.
@@ -117,11 +140,11 @@ def fast_router(state: Dict[str, Any]) -> Dict[str, Any]:
                 "reformulation_confidence": 0.7,
             }
 
-        from django.conf import settings
         timeout_s = float(getattr(settings, "AGENT_ROUTING_TIMEOUT_S", 8))
         try:
             response = _invoke_with_timeout(
-                llm, PROMPT.format(history=transcript, message=msg), timeout_s)
+                llm, PROMPT.format(history=transcript, previous=previous_block, message=msg),
+                timeout_s)
             raw = response.content if hasattr(response, "content") else str(response)
             parsed = _parse_json(raw)
         except _futures.TimeoutError:
@@ -139,10 +162,26 @@ def fast_router(state: Dict[str, Any]) -> Dict[str, Any]:
         if intent not in _VALID_INTENTS:
             intent = "read"
 
+        def _list(v):
+            return [str(x).strip() for x in (v or []) if str(x).strip()][:8] \
+                if isinstance(v, list) else []
+        plan = {
+            "subjects": _list(parsed.get("subjects")),
+            "filters": _list(parsed.get("filters")),
+            "measure": str(parsed.get("measure") or "").strip(),
+            "breakdown": str(parsed.get("breakdown") or "").strip(),
+            "builds_on_previous": bool(parsed.get("builds_on_previous")) and bool(prev),
+            "previous": prev if (parsed.get("builds_on_previous") and prev) else None,
+        }
+        try:
+            conf = float(parsed.get("confidence", 0.85))
+        except (TypeError, ValueError):
+            conf = 0.85
         return {
             "intent": intent,
-            "reformulated_message": parsed.get("reformulated", msg),
-            "reformulation_confidence": float(parsed.get("confidence", 0.85)),
+            "reformulated_message": (parsed.get("reformulated") or msg).strip(),
+            "reformulation_confidence": conf,
+            "question_plan": plan,
         }
 
     return run_node("fast_router", "Understanding question", _work, state)
@@ -172,3 +211,50 @@ def _parse_json(text: str) -> Dict[str, Any]:
         return json.loads(text[start:end + 1])
     except json.JSONDecodeError:
         return {}
+
+
+def _clip(text: str, n: int) -> str:
+    text = " ".join(str(text).split())
+    return text if len(text) <= n else text[: n - 1] + "…"
+
+
+def _with_output_cap(llm, cap: int):
+    """A COPY of the model with a reply-length cap (the model object is
+    shared, so it must never be modified in place). The cap is generous:
+    "thinking" models spend part of it reasoning before the JSON."""
+    update = {}
+    for attr in ("num_predict", "max_tokens", "max_output_tokens"):
+        if hasattr(llm, attr):
+            update[attr] = cap
+    if not update:
+        return llm
+    try:
+        return llm.model_copy(update=update)
+    except Exception:
+        return llm
+
+
+def _previous_answer(conversation_id, exclude_message_id=None):
+    """What data the last answer in this conversation came from."""
+    if not conversation_id:
+        return None
+    try:
+        from conversations.models import Message, MessageRole
+        last = (Message.objects.filter(conversation_id=conversation_id, role=MessageRole.ASSISTANT)
+                .exclude(pk=exclude_message_id).exclude(content="")
+                .order_by("-created_at").first())
+        if not last:
+            return None
+        for src in last.sources or []:
+            if isinstance(src, dict) and src.get("kind") == "database" and src.get("query"):
+                return {
+                    "question": last.original_query or "",
+                    "query": src.get("query") or "",
+                    "source": src.get("datasource_name") or "",
+                    "datasource_id": src.get("datasource_id"),
+                    "tables": [str(t) for t in (src.get("tables") or [])][:6],
+                    "rows": src.get("rowcount"),
+                }
+    except Exception:
+        logger.debug("previous answer lookup failed", exc_info=True)
+    return None

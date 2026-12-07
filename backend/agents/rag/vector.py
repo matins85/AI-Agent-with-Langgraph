@@ -144,17 +144,41 @@ def find_relevant_tables(
     datasource_ids: Optional[List[str]] = None,
     limit: int = 5,
     user_id: Optional[int] = None,
+    subjects: Optional[List[str]] = None,
 ) -> List[Dict[str, Any]]:
-    """Semantic table discovery.
+    """Tables relevant to the question (see find_tables_and_concepts)."""
+    return find_tables_and_concepts(query, datasource_ids, limit, user_id, subjects)[0]
 
-    Uses pgvector cosine similarity against the `embedding` field on
-    SchemaTable, which was populated by the schema sync job from
-    `table_name + description + column_names`. Falls back to keyword
-    matching when no embeddings are populated yet (first-time setup).
 
-    Score signals layered on top of similarity:
-      - row-count tiebreaker (empty tables aren't what the user means)
+def find_tables_and_concepts(
+    query: str,
+    datasource_ids: Optional[List[str]] = None,
+    limit: int = 5,
+    user_id: Optional[int] = None,
+    subjects: Optional[List[str]] = None,
+    ideas: Optional[List[str]] = None,
+):
+    """Returns (tables, concept_map).
+
+    Tables are found by meaning (question + each subject). Each idea in
+    the question (subjects, conditions, what to calculate) is also matched
+    against COLUMN fingerprints — built from column names, meanings and
+    real values — so an idea finds the column that holds it even when the
+    column is named differently. Tables holding the best column matches
+    are pulled in, and the concept map tells the query writer where each
+    idea most likely lives.
     """
+    # Details of the table matching:
+    # Semantic table discovery.
+    #
+    # Uses pgvector cosine similarity against the `embedding` field on
+    # SchemaTable, which was populated by the schema sync job from
+    # `table_name + description + column_names`. Falls back to keyword
+    # matching when no embeddings are populated yet (first-time setup).
+    #
+    # Score signals layered on top of similarity:
+    # - row-count tiebreaker (empty tables aren't what the user means)
+    #
     from datasources.models import SchemaTable
     from pgvector.django import CosineDistance
 
@@ -175,18 +199,40 @@ def find_relevant_tables(
     import logging as _logging
     _log = _logging.getLogger(__name__)
     scored: List[Any] = []
+    concept_map: List[Dict[str, Any]] = []
     embedded = qs.filter(embedding__isnull=False)
     if embedded.exists():
         try:
             from agents.llm_factory import get_embedding_model
-            qvec = get_embedding_model().embed_query(query)
-            for t in (embedded.annotate(distance=CosineDistance("embedding", qvec))
-                      .order_by("distance")[: limit * 4]):
-                score = 1.0 - float(t.distance)
-                if (t.row_count or 0) == 0:
-                    score -= 0.05   # empty tables are rarely what's meant
-                t._score = round(score, 4)
-                scored.append((score, t))
+            # One search for the whole question plus one per thing it
+            # mentions, embedded in a single request. Each mentioned thing
+            # is guaranteed its best tables, so a question that ties several
+            # kinds of records together doesn't lose the less obvious ones.
+            queries = [query] + [x for x in (subjects or []) if x and x != query][:6]
+            emb = get_embedding_model()
+            vecs = emb.embed_documents(queries) if len(queries) > 1 else [emb.embed_query(query)]
+            best: Dict[int, Any] = {}
+            guaranteed: List[int] = []
+            for qi, qvec in enumerate(vecs):
+                hits = list(embedded.annotate(distance=CosineDistance("embedding", qvec))
+                            .order_by("distance")[: limit * 3])
+                for rank, t in enumerate(hits):
+                    score = 1.0 - float(t.distance)
+                    if (t.row_count or 0) == 0:
+                        score -= 0.05   # empty tables are rarely what's meant
+                    if t.id not in best or score > best[t.id]._score:
+                        t._score = round(score, 4)
+                        best[t.id] = t
+                    if qi > 0 and rank < 2 and t.id not in guaranteed:
+                        guaranteed.append(t.id)
+            concept_map = _match_ideas_to_columns(
+                emb, list(dict.fromkeys([x for x in (subjects or []) + (ideas or []) if x]))[:10]
+                or [query], qs, best, guaranteed)
+            scored = [(t._score, t) for t in best.values()]
+            # Make sure each subject's top tables survive the cut below.
+            for t_id in guaranteed:
+                if t_id in best:
+                    best[t_id]._guaranteed = True
         except Exception:
             _log.warning("Semantic table search failed; using word matching", exc_info=True)
             embedded = qs.none()
@@ -195,7 +241,8 @@ def find_relevant_tables(
     missing_list = list(missing[:500])
     if missing_list:
         _queue_embedding_repair([t.datasource_id for t in missing_list if t.embedding is None])
-        terms = {w for w in re.findall(r"\w+", query.lower()) if len(w) > 2}
+        terms = {w for w in re.findall(r"\w+", " ".join([query] + list(subjects or [])).lower())
+                 if len(w) > 2}
         if terms:
             for t in missing_list:
                 blob = " ".join([t.table_name, t.description or ""]
@@ -213,8 +260,85 @@ def find_relevant_tables(
                 scored.append((score, t))
 
     scored.sort(key=lambda x: (-x[0], -(x[1].row_count or 0)))
-    tables = _dedupe_upload_duplicates([t for _, t in scored])
-    return _serialise(tables[:limit])
+    ordered = _dedupe_upload_duplicates([t for _, t in scored])
+    keep = [t for t in ordered if getattr(t, "_guaranteed", False)][:limit]
+    for t in ordered:
+        if len(keep) >= limit:
+            break
+        if t not in keep:
+            keep.append(t)
+    keep.sort(key=lambda t: -(t._score or 0))
+    keep += _bridge_tables(keep, qs)
+    return _serialise(keep), concept_map
+
+
+def _match_ideas_to_columns(emb, ideas: List[str], tables_qs, best: Dict[int, Any],
+                            guaranteed: List[int]) -> List[Dict[str, Any]]:
+    """Match each idea to column fingerprints. Adds the matched columns'
+    tables to `best` (and guarantees the top one per idea)."""
+    from django.conf import settings
+    from datasources.models import SchemaColumn
+    from datasources.value_hints import known_values
+    from pgvector.django import CosineDistance
+    per_idea = int(getattr(settings, "COLUMN_MATCHES_PER_IDEA", 4))
+    floor = float(getattr(settings, "COLUMN_MATCH_MIN_SIMILARITY", 0.3))
+    spread = float(getattr(settings, "COLUMN_MATCH_SPREAD", 0.12))
+    cols_qs = SchemaColumn.objects.filter(table__in=tables_qs, embedding__isnull=False) \
+        .select_related("table")
+    if not ideas or not cols_qs.exists():
+        return []
+    vecs = emb.embed_documents(ideas) if len(ideas) > 1 else [emb.embed_query(ideas[0])]
+    concept_map = []
+    for idea, v in zip(ideas, vecs):
+        hits = list(cols_qs.annotate(distance=CosineDistance("embedding", v))
+                    .order_by("distance")[:per_idea])
+        if not hits:
+            continue
+        top = 1.0 - float(hits[0].distance)
+        matches = []
+        for rank, c in enumerate(hits):
+            sim = 1.0 - float(c.distance)
+            if sim < floor or sim < top - spread:
+                continue
+            t = c.table
+            matches.append({
+                "table_id": t.id, "schema": t.schema_name, "table": t.table_name,
+                "column": c.name, "score": round(sim, 3),
+                "values": known_values(c)[:8],
+                "meaning": (c.description or "")[:100],
+            })
+            if t.id not in best or sim > getattr(best[t.id], "_score", 0):
+                t._score = round(sim, 4)
+                best[t.id] = t
+            if rank == 0 and t.id not in guaranteed:
+                guaranteed.append(t.id)
+        if matches:
+            concept_map.append({"idea": idea, "matches": matches})
+    return concept_map
+
+
+def _bridge_tables(selected: List[Any], qs, max_add: int = 2) -> List[Any]:
+    """Tables that connect two or more of the selected tables (verified
+    links), so a query can join them even if the question never names
+    the table in between."""
+    try:
+        from collections import Counter
+        from datasources.relationships import linked_table_ids
+        chosen = {t.id for t in selected}
+        counts = Counter()
+        for t in selected:
+            for other in set(linked_table_ids(t.intelligence or {})):
+                if other not in chosen:
+                    counts[other] += 1
+        ids = [i for i, n in counts.most_common() if n >= 2][:max_add]
+        if not ids:
+            return []
+        bridges = list(qs.filter(id__in=ids))
+        for b in bridges:
+            b._score = round(min((t._score or 0) for t in selected) - 0.01, 4)
+        return bridges
+    except Exception:
+        return []
 
 
 def _queue_embedding_repair(datasource_ids) -> None:

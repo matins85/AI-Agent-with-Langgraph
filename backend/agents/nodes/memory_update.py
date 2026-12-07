@@ -6,6 +6,8 @@ from conversations.models import Message
 from ._emit import run_node
 
 
+from common.jsonsafe import to_json_safe
+
 def memory_update(state: Dict[str, Any]) -> Dict[str, Any]:
     def _work(s):
         message_id = s.get("message_id")
@@ -19,7 +21,7 @@ def memory_update(state: Dict[str, Any]) -> Dict[str, Any]:
         msg.content = s.get("response", msg.content)
         msg.scores = s.get("scores", {})
         msg.reformulated_query = s.get("reformulated_message", "")
-        msg.attachments = s.get("attachments", [])
+        msg.attachments = to_json_safe(s.get("attachments", []))
         msg.save(update_fields=["content", "scores", "reformulated_query", "attachments"])
         return {}
 

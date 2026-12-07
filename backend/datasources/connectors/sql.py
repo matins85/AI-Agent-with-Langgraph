@@ -244,6 +244,34 @@ class SQLConnector(BaseConnector):
     def _qcol(self, column: str) -> str:
         return f"`{column}`" if self.datasource.type == DataSourceType.MYSQL else f'"{column}"'
 
+    def sample_distinct(self, schema: str, table: str, column: str, n: int = 200) -> List[Any]:
+        """Up to n distinct non-empty values of a column."""
+        q, c = self._qualify(schema, table), self._qcol(column)
+        n = int(n)
+        if self.datasource.type == DataSourceType.MSSQL:
+            sql = f"SELECT DISTINCT TOP {n} {c} FROM {q} WHERE {c} IS NOT NULL"
+        else:
+            sql = f"SELECT DISTINCT {c} FROM {q} WHERE {c} IS NOT NULL LIMIT {n}"
+        with self.engine.connect() as conn:
+            return [r[0] for r in conn.execute(text(sql)).fetchall()]
+
+    def count_matching(self, schema: str, table: str, column: str, values: List[Any]) -> int:
+        """How many of `values` exist in table.column. Compared as text so
+        differing column types (number vs text ids) still line up."""
+        from sqlalchemy import bindparam
+        vals = sorted({str(v) for v in values if v is not None})
+        if not vals:
+            return 0
+        q, c = self._qualify(schema, table), self._qcol(column)
+        as_text = {
+            DataSourceType.MYSQL: f"CAST({c} AS CHAR)",
+            DataSourceType.MSSQL: f"CAST({c} AS NVARCHAR(4000))",
+        }.get(self.datasource.type, f"CAST({c} AS TEXT)")
+        stmt = text(f"SELECT COUNT(DISTINCT {as_text}) FROM {q} WHERE {as_text} IN :vals") \
+            .bindparams(bindparam("vals", expanding=True))
+        with self.engine.connect() as conn:
+            return int(conn.execute(stmt, {"vals": vals}).scalar() or 0)
+
     def search_values(self, schema: str, table: str, column: str,
                       terms: List[str], limit: int = 50) -> List[Tuple[Any, int]]:
         """Values that start with any term, or have a word starting with it

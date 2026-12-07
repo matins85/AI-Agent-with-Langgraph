@@ -114,6 +114,31 @@ def _extract_table_refs(sql: str) -> List[str]:
     return refs
 
 
+def _mongo_collection_refs(spec_text: str) -> List[str]:
+    """Collections a MongoDB JSON operation reads: its own collection plus
+    any $lookup / $unionWith / $graphLookup sources."""
+    try:
+        from bson import json_util
+        spec = json_util.loads(spec_text)
+    except Exception:
+        return []
+    refs = [spec.get("collection")] if isinstance(spec, dict) else []
+
+    def walk(node):
+        if isinstance(node, dict):
+            for k, v in node.items():
+                if k in ("$lookup", "$graphLookup") and isinstance(v, dict):
+                    refs.append(v.get("from"))
+                if k == "$unionWith":
+                    refs.append(v.get("coll") if isinstance(v, dict) else v)
+                walk(v)
+        elif isinstance(node, list):
+            for x in node:
+                walk(x)
+    walk(spec.get("pipeline") if isinstance(spec, dict) else None)
+    return [r for r in dict.fromkeys(refs) if isinstance(r, str) and r]
+
+
 def _missing_tables(datasource, sql: str) -> List[str]:
     """Return the table refs in `sql` that don't exist in this datasource.
 
@@ -124,7 +149,8 @@ def _missing_tables(datasource, sql: str) -> List[str]:
     case the executor will just run the query and surface any real DB
     error itself.
     """
-    refs = _extract_table_refs(sql)
+    refs = _mongo_collection_refs(sql) if sql.lstrip().startswith("{") \
+        else _extract_table_refs(sql)
     if not refs:
         return []
     try:
@@ -132,9 +158,9 @@ def _missing_tables(datasource, sql: str) -> List[str]:
         known = set()
         for t in SchemaTable.objects.filter(
             datasource=datasource
-        ).values("schema_name", "name"):
+        ).values("schema_name", "table_name"):
             schema = (t["schema_name"] or "").strip()
-            name = (t["name"] or "").strip()
+            name = (t["table_name"] or "").strip()
             if not name:
                 continue
             if schema:
@@ -188,6 +214,8 @@ def generate_sql(
     exhaustive: bool = False,
     tables: Optional[List[Dict[str, Any]]] = None,
     feedback: str = "",
+    question_plan: Optional[Dict[str, Any]] = None,
+    concept_map: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Produce a SQL query for the question, grounded in Schema Intelligence.
 
@@ -227,10 +255,17 @@ def generate_sql(
         logger.debug("confirmed meanings skipped", exc_info=True)
         confirmed = ""
 
+    understanding = _understanding_block(question_plan or {}, str(datasource.id))
+    concepts = _concept_block(concept_map or [], {t["table_id"] for t in tables})
+
     def _assemble(tbls, compact, n_examples):
         p = _build_sql_prompt(question, datasource, _render_schema_context(tbls, compact=compact),
                               mode, exhaustive, examples[:n_examples])
         p += "\n" + (confirmed + "\n" if confirmed else "") + _VALUE_RULES
+        if understanding:
+            p += "\n" + understanding
+        if concepts:
+            p += "\n" + concepts
         if feedback:
             p += (
                 "\nYour previous attempt did not work:\n"
@@ -278,6 +313,7 @@ def generate_sql(
             logger.exception("SQL generation failed")
             return {"success": False, "error": _friendly_llm_error(exc)}
 
+    assumptions = _extract_assumptions(raw)
     sql = _extract_sql(raw)
     if not sql:
         return {"success": False, "error": "LLM produced no SQL", "raw": raw[:1000]}
@@ -322,6 +358,11 @@ def generate_sql(
 
     # Classify the operation
     operation = _classify_operation(sql)
+    if datasource.type == "mongodb" and operation != "select":
+        return {"success": False,
+                "error": "The model did not produce a valid read-only MongoDB JSON "
+                         "operation (find / count / aggregate).",
+                "raw": sql[:500]}
 
     return {
         "success": True,
@@ -331,6 +372,7 @@ def generate_sql(
         "operation": operation,
         "tables_used": [f"{t['schema']}.{t['table']}" if t["schema"] else t["table"] for t in tables],
         "table_ids": table_ids,
+        "assumptions": assumptions,
         "exhaustive": exhaustive,
     }
 
@@ -490,6 +532,66 @@ def _friendly_llm_error(exc: Exception) -> str:
     return f"LLM call failed: {str(exc)[:200]}"
 
 
+def _concept_block(concept_map: List[Dict[str, Any]], table_ids) -> str:
+    """Where each idea in the question most likely lives in THIS source,
+    found by meaning and real values (not by column names)."""
+    lines = []
+    for c in concept_map[:8]:
+        hits = [m for m in c.get("matches") or [] if m.get("table_id") in table_ids][:3]
+        if not hits:
+            continue
+        parts = []
+        for m in hits:
+            tbl = f"{m['schema']}.{m['table']}" if m.get("schema") else m["table"]
+            bit = f"{tbl}.{m['column']}"
+            if m.get("values"):
+                bit += " (values: " + ", ".join(repr(v) for v in m["values"][:6]) + ")"
+            parts.append(bit)
+        lines.append(f'  - "{c["idea"]}" -> ' + "; ".join(parts))
+    if not lines:
+        return ""
+    return ("Where the question's ideas most likely live in this data (matched by "
+            "meaning and real values, best first — the user's words may differ from "
+            "column names; a value can stand for an idea):\n" + "\n".join(lines) + "\n")
+
+
+def _understanding_block(plan: Dict[str, Any], datasource_id: str) -> str:
+    """How the question was understood, and (for follow-ups) the lookup
+    that produced the previous answer, so the query can build on it."""
+    lines = []
+    if plan.get("subjects"):
+        lines.append("  involves: " + "; ".join(plan["subjects"]))
+    if plan.get("filters"):
+        lines.append("  conditions: " + "; ".join(plan["filters"]))
+    if plan.get("measure"):
+        lines.append("  return: " + plan["measure"])
+    if plan.get("breakdown"):
+        lines.append("  compare/group by: " + plan["breakdown"] +
+                     "  <- group by the column that holds THIS grouping, not by individual records")
+    out = ""
+    if lines:
+        out = ("How the question was understood (use it to pick tables, joins and "
+               "filters):\n" + "\n".join(lines) + "\n")
+    prev = plan.get("previous") or {}
+    if plan.get("builds_on_previous") and prev.get("query") \
+            and str(prev.get("datasource_id")) == str(datasource_id):
+        out += ("This question builds on the previous answer. The previous question was: "
+                f"{prev.get('question', '')!r}\nThe lookup that answered it:\n{prev['query']}\n"
+                "Start from that lookup and narrow, extend or reuse it as the new question asks.\n")
+    return out
+
+
+def _link_lines(intel: Dict[str, Any], limit: int = 8) -> List[str]:
+    out = []
+    for l in (intel.get("relationships") or [])[:limit]:
+        tgt = f"{l['to_schema']}.{l['to_table']}" if l.get("to_schema") else l["to_table"]
+        out.append(f"    - {l['column']} -> {tgt}.{l['to_column']} ({int(l.get('match', 1) * 100)}% of values match)")
+    for l in (intel.get("referenced_by") or [])[:limit]:
+        src = f"{l['from_schema']}.{l['from_table']}" if l.get("from_schema") else l["from_table"]
+        out.append(f"    - {src}.{l['from_column']} -> this.{l['column']}")
+    return out
+
+
 def _render_schema_context(tables: List[Dict[str, Any]], compact: bool = False) -> str:
     """Turn Schema Intelligence into a prompt chunk. `compact` keeps what
     matters most (columns, meanings, example values, a few pitfalls) and
@@ -541,6 +643,10 @@ def _render_schema_context(tables: List[Dict[str, Any]], compact: bool = False) 
             if hints:
                 lines.append(f"        # stats: {'; '.join(hints)}")
 
+        links = _link_lines(intel)
+        if links:
+            lines.append("  LINKS to other tables (verified against the data; use for joins):")
+            lines.extend(links)
         if intel.get("gotchas"):
             lines.append("  GOTCHAS (apply these):")
             for g in (intel["gotchas"][:3] if compact else intel["gotchas"]):
@@ -643,6 +749,8 @@ def _build_sql_prompt(question: str, datasource: DataSource,
                       schema_context: str, mode: str,
                       exhaustive: bool = False,
                       examples: Optional[List[Dict[str, Any]]] = None) -> str:
+    if datasource.type == "mongodb":
+        return _build_mongo_prompt(question, schema_context, examples)
     dialect = {
         "postgres": "PostgreSQL",
         "mysql": "MySQL",
@@ -717,16 +825,64 @@ fences, nothing else.
 # ======================================================================
 # Response parsing
 # ======================================================================
+def _build_mongo_prompt(question: str, schema_context: str,
+                        examples: Optional[List[Dict[str, Any]]] = None) -> str:
+    """MongoDB has no SQL: the connector runs ONE JSON operation."""
+    ex = ""
+    if examples:
+        ex = "\nSimilar past questions (use their shape as a guide):\n" + "\n".join(
+            f"  Q: {e['question']}\n  A: {e['sql']}" for e in examples)
+    return f"""You are an expert MongoDB developer.
+
+Collections (each TABLE below is a collection; columns are document fields):
+{schema_context}
+{ex}
+User question: {question}
+
+Write ONE read-only MongoDB operation as a JSON object, using one of:
+  {{"op": "count", "collection": "<name>", "filter": {{...}}}}
+  {{"op": "find", "collection": "<name>", "filter": {{...}}, "projection": {{...}}, "sort": {{"<field>": 1}}, "limit": <n>}}
+  {{"op": "aggregate", "collection": "<name>", "pipeline": [ ... ]}}
+Rules:
+- Use "count" for how-many questions, "aggregate" for grouping, sums,
+  averages or joins ($lookup), and "find" to list documents.
+- Read only: never use $out or $merge.
+- Use MongoDB extended JSON for special values: dates as
+  {{"$date": "2024-01-31T00:00:00Z"}}, ids as {{"$oid": "<24 hex chars>"}}.
+- Use only collections and fields shown above. Nested fields use dot
+  notation ("a.b").
+- Only add "limit" when the user asked for a sample or top-N.
+
+Reply with ONLY the JSON inside ```json``` code fences, nothing else.
+"""
+
+
+def _extract_assumptions(text: str) -> str:
+    """The model's plain-words interpretation line (before the code fence)."""
+    import re
+    head = (text or "").split("```")[0]
+    m = re.search(r"ASSUMPTIONS:\s*(.+)", head, flags=re.IGNORECASE | re.DOTALL)
+    if not m:
+        return ""
+    out = " ".join(m.group(1).split())[:600]
+    return "" if out.lower().rstrip(".") in ("none", "n/a", "") else out
+
+
 def _extract_sql(text: str) -> str:
     """Pull SQL out of a markdown code fence, falling back to the whole string."""
     import re
-    m = re.search(r"```(?:sql)?\s*(.+?)```", text, flags=re.DOTALL | re.IGNORECASE)
+    m = re.search(r"```(?:[a-zA-Z]+)?\s*(.+?)```", text, flags=re.DOTALL | re.IGNORECASE)
     if m:
         return m.group(1).strip().rstrip(";")
-    return text.strip().rstrip(";")
+    # No fence: drop a leading ASSUMPTIONS line if the model wrote one.
+    lines = [l for l in text.strip().splitlines()
+             if not l.strip().upper().startswith("ASSUMPTIONS:")]
+    return "\n".join(lines).strip().rstrip(";")
 
 
 def _classify_operation(sql: str) -> str:
+    if sql.lstrip().startswith("{"):
+        return _classify_mongo(sql)
     stripped = sql.lstrip().upper()
     for kw in MUTATION_KEYWORDS:
         if stripped.startswith(kw):
@@ -736,19 +892,56 @@ def _classify_operation(sql: str) -> str:
     return "other"
 
 
+def _classify_mongo(spec_text: str) -> str:
+    """A MongoDB JSON operation: 'select' for reads, 'other' otherwise."""
+    try:
+        from bson import json_util
+        spec = json_util.loads(spec_text)
+    except Exception:
+        return "other"
+    if not isinstance(spec, dict) or spec.get("op") not in ("find", "count", "aggregate"):
+        return "other"
+    text = json.dumps(spec.get("pipeline") or [], default=str)
+    if '"$out"' in text or '"$merge"' in text:
+        return "other"
+    return "select"
+
+
 _VALUE_RULES = """
-Understanding the user:
-- Work out what the user means from the schema descriptions, the column
-  meanings, the listed sample values/value shares and any confirmed meanings.
-  Users often use short forms, abbreviations or other spellings: map them to
-  the stored values (include every stored variant that means the same thing,
-  with IN (...)). For free-text/name columns, a case-insensitive partial
-  match (ILIKE '%...%' or LOWER(...) LIKE ...) is fine.
-- Do NOT guess when you genuinely can't tell what a word refers to (it fits
-  none of the known values/columns, or fits several different things).
-  Instead reply inside the code fence with exactly:
+Understanding the user — think like an analyst:
+- Users speak in business terms, not column names. Map each idea to the data
+  using the table/column meanings, the real values, the links between tables
+  and the "where the ideas live" hints. An idea may be a column (under any
+  name), a VALUE stored inside a column (a kind, state or label), or a
+  combination (records filtered by a value, then grouped by another column).
+- Derive measures the user names from the data itself: decide which real
+  stored values represent the outcome the user is asking about, and compute
+  rates as (records with that outcome) / (all relevant records).
+  When the question compares groups, group by the column that holds them.
+- Match the level the user asked about: when they compare groups or kinds,
+  GROUP BY the column that holds those groups (it may sit in a linked table
+  — join to it). Never answer a question about groups with individual records.
+- Results are read by people: when a result identifies records or groups by
+  an internal id/code, join to the linked table and return its human-readable
+  name/title/label column (pick it from meanings and values) instead of the id.
+- For comparisons and rankings, return EVERY group with ALL requested
+  measures (plus the count of records behind each), sorted best first.
+- Users use short forms, abbreviations or other spellings: map them to the
+  stored values (include every stored variant that means the same thing:
+  IN (...) in SQL, $in in MongoDB). For free-text/name fields, a
+  case-insensitive partial match is fine (ILIKE '%...%' in SQL,
+  {"$regex": "...", "$options": "i"} in MongoDB).
+- Prefer a reasonable interpretation over asking. Ask ONLY when nothing in
+  the data plausibly fits an idea, or when two readings are about equally
+  likely AND would give very different answers. Then reply inside the code
+  fence with exactly:
   CLARIFY {"term": "<the user's word>", "column": "<column name>", "options": ["<likely value>", ...]}
   listing up to 8 likely values taken from the schema above.
+
+Output format (this overrides any earlier format instruction):
+  First one line starting with "ASSUMPTIONS:" saying, in plain everyday words
+  (no table or column names, no code), how you interpreted the user's terms
+  and what you counted (or "ASSUMPTIONS: none"). Then the code fence.
 """
 
 

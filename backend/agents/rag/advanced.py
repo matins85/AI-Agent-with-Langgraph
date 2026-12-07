@@ -252,13 +252,14 @@ def cache_save(question: str, answer: str,
         if SemanticCacheEntry.objects.filter(question_hash=qhash).exists():
             return
         emb = get_embedding_model().embed_query(question)
+        from common.jsonsafe import to_json_safe
         SemanticCacheEntry.objects.create(
             question_hash=qhash,
             question=question,
             answer=answer,
-            sources=sources or [],
-            models_used=models_used or [],
-            scores=scores or {},
+            sources=to_json_safe(sources or []),
+            models_used=to_json_safe(models_used or []),
+            scores=to_json_safe(scores or {}),
             embedding=emb,
         )
     except Exception as exc:

@@ -7,6 +7,12 @@ from agents.rag.hybrid import hybrid_retrieve
 from agents.rag.sql import execute_sql, generate_sql
 
 
+
+def _gen(s: Dict[str, Any], *args, **kwargs):
+    """generate_sql with this question's understanding attached (retries too)."""
+    kwargs.setdefault("question_plan", s.get("question_plan") or {})
+    return generate_sql(*args, **kwargs)
+
 def _settle_sources(executed: list, question: str):
     """When a query ran on more than one candidate source (they were too
     close to call), keep the one that actually has the data. If several
@@ -53,7 +59,7 @@ def _run_sql_with_recovery(
         # One-shot repair. The old few-shot that caused the dead
         # reference has been deleted inside execute_sql; regenerating
         # from the same question should now produce clean SQL.
-        fresh = generate_sql(
+        fresh = _gen(s, 
             question,
             datasource_ids=[item["datasource_id"]],
             mode="read",
@@ -81,7 +87,7 @@ def _run_sql_with_recovery(
             f"not exist on this table. Use a different column for ordering "
             f"or filtering if needed, or omit that clause entirely.)"
         )
-        fresh = generate_sql(
+        fresh = _gen(s, 
             hinted,
             datasource_ids=[item["datasource_id"]],
             mode="read",
@@ -108,7 +114,7 @@ def _run_sql_with_recovery(
                     "A filter value probably doesn't match how the data is "
                     "written, or the wrong column/table was used.")
     if feedback:
-        fresh = generate_sql(
+        fresh = _gen(s, 
             question,
             datasource_ids=[item["datasource_id"]],
             mode="read",
@@ -142,6 +148,7 @@ def retrieve(state: Dict[str, Any]) -> Dict[str, Any]:
             datasource_ids=s.get("datasource_ids"),
             document_ids=s.get("document_ids"),
             prefer_ds_id=previous_source(s.get("conversation_id"), s.get("message_id")),
+            question_plan=s.get("question_plan") or {},
         )
         emit_tool_call(s, "hybrid_rag", {"question": question}, {"strategy": plan["strategy"]})
 
@@ -157,7 +164,7 @@ def retrieve(state: Dict[str, Any]) -> Dict[str, Any]:
                     if (not item.get("success") and not item.get("no_query_needed")
                             and not item.get("rate_limited") and item.get("error")):
                         # Writing the query itself failed: one retry with the reason.
-                        again = generate_sql(
+                        again = _gen(s, 
                             question, mode="read",
                             feedback=f"Problem: {str(item.get('error'))[:300]}"
                                      + (f"\nYour reply was: {item.get('raw', '')[:300]}"

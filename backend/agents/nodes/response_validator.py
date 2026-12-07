@@ -29,6 +29,10 @@ Score each dimension from 0.0 to 1.0 and return JSON ONLY:
 """
 
 
+import logging
+
+logger = logging.getLogger(__name__)
+
 def response_validator(state: Dict[str, Any]) -> Dict[str, Any]:
     def _work(s):
         intent = s.get("intent")

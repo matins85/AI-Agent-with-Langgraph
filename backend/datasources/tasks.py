@@ -80,7 +80,11 @@ def enrich_schema_semantics(datasource_id, force=False):
                 enriched += 1
             else:
                 failed += 1
-        except Exception:
+        except Exception as exc:
+            if not SchemaTable.objects.filter(pk=table.pk).exists():
+                logger.info("Table %s.%s was removed during enrichment; skipped",
+                            table.schema_name, table.table_name)
+                continue
             failed += 1
             logger.warning("Enrichment failed for %s.%s (id=%s)",
                            table.schema_name, table.table_name, table.pk,
@@ -91,7 +95,24 @@ def enrich_schema_semantics(datasource_id, force=False):
                 pass
         # Breathing room so live questions aren't starved on a shared model.
         _time.sleep(pause)
-    result = {"enriched": enriched, "skipped": skipped, "failed": failed}
+    # Fingerprints for anything still missing them (tables and columns).
+    try:
+        from .column_index import index_columns, embed_table, tables_missing_fingerprints
+        for t in tables_missing_fingerprints(SchemaTable.objects.filter(datasource=ds)):
+            if t.embedding is None:
+                embed_table(t)
+            index_columns([t])
+    except Exception:
+        logger.warning("Fingerprinting failed for %s", ds.name, exc_info=True)
+
+    # How the tables connect (verified against the data).
+    try:
+        from .relationships import discover_relationships
+        rel = discover_relationships(ds)
+    except Exception:
+        logger.warning("Relationship discovery failed for %s", ds.name, exc_info=True)
+        rel = {}
+    result = {"enriched": enriched, "skipped": skipped, "failed": failed, "links": rel.get("found")}
     logger.info("Semantic enrichment for %s complete: %s", ds.name, result)
     return result
 
@@ -129,13 +150,13 @@ def test_connection(datasource_id):
 def embed_missing_tables(datasource_id):
     """Create the meaning embedding for tables that don't have one, so the
     agent can match questions to them."""
-    from .introspection.runner import _embed_table_text
+    from .column_index import embed_table, index_columns, tables_missing_fingerprints
     done, failed = 0, 0
-    for t in SchemaTable.objects.filter(datasource_id=datasource_id, embedding__isnull=True):
+    for t in tables_missing_fingerprints(SchemaTable.objects.filter(datasource_id=datasource_id)):
         try:
-            cols = list(t.columns.values_list("name", flat=True))
-            t.embedding = _embed_table_text(t.table_name, t.description or "", cols)
-            t.save(update_fields=["embedding"])
+            if t.embedding is None:
+                embed_table(t)
+            index_columns([t])
             done += 1
         except Exception:
             failed += 1

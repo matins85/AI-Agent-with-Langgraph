@@ -93,6 +93,24 @@ Formatting:
   `##` subheadings only when there are at least two distinct sections.
 - Bold is for emphasis within a sentence, not whole lines.
 
+Answering comparisons, rankings and "which is best" questions:
+- Open with the direct answer in one sentence (the winner, and by how much).
+- Then show ALL the groups in a small table: one row per group, a column for
+  each measure the user asked about, plus how many records each is based on.
+  Sort best first.
+- Say in one plain sentence how "better" was judged when there are several
+  measures (e.g. which one decided it, or how they were weighed).
+- If a measure is the same for every group, say it doesn't separate them
+  and that how it was counted may need checking — don't present it as a
+  finding.
+- If a group is based on very few records, say so (it's less reliable).
+
+Identifiers:
+- Never show internal ids or codes (long strings of letters and digits,
+  hashes, uuids). Use the readable name from the data. If the data only
+  gives an id, describe the item instead (e.g. "one account") and say a
+  readable name isn't available.
+
 Grounding rules (non-negotiable):
 - Cite specific numbers and names from the provided context when they
   support the answer. Do not invent numbers.
@@ -112,6 +130,8 @@ action the user asked about — all in plain language.
 # ==============================================================================
 # State schema
 # ==============================================================================
+from common.jsonsafe import to_json_safe
+
 class AgentState(TypedDict, total=False):
     user_id: int
     conversation_id: str
@@ -141,6 +161,7 @@ class AgentState(TypedDict, total=False):
     datasource_ids: Optional[List[str]]
     document_ids: Optional[List[str]]
     value_clarification: Dict[str, Any]
+    question_plan: Dict[str, Any]
     resumed_clarification: Dict[str, Any]
     clarification_reason: str
     clarification_candidates: List[Dict[str, Any]]
@@ -533,7 +554,15 @@ def _rows_for_llm(result: Dict[str, Any]) -> str:
     def cell(v):
         t = "" if v is None else str(v)
         return t.replace("|", "/").replace("\n", " ")[:200]
-    lines = [" | ".join(cols)] if cols else []
+    # Columns whose values are all internal identifiers (long hex strings,
+    # uuids) are labelled so the answer never shows them to the user.
+    import re as _re
+    _id_like = _re.compile(r"^(?:[0-9a-fA-F]{16,}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$")
+    def _all_ids(c):
+        vals = [str(r.get(c)) for r in shown if r.get(c) not in (None, "")]
+        return bool(vals) and all(_id_like.match(v) for v in vals)
+    headers = [f"{c} (internal id: never show)" if _all_ids(c) else c for c in cols]
+    lines = [" | ".join(headers)] if cols else []
     for r in shown:
         lines.append(" | ".join(cell(r.get(c)) for c in cols) if cols else cell(r))
     note = f"[Query returned {total} rows"
@@ -629,6 +658,13 @@ def _render_context(state: AgentState) -> str:
         # the query text makes it say unhelpful things like "the context
         # only contains the SQL query, not the results."
 
+    _assumed = [((e.get("plan") or {}).get("assumptions") or "").strip()
+                for e in (state.get("executed_queries") or [])]
+    _assumed = [a for a in _assumed if a]
+    if _assumed:
+        parts.append("[How the question was interpreted: " + " ".join(_assumed[:2]) +
+                     " — state this briefly and plainly at the start of the answer (one "
+                     "sentence, no table or column names) so the user can correct it.]")
     _rc = state.get("resumed_clarification") or {}
     if _rc.get("values") or _rc.get("meaning"):
         meant = (", ".join(repr(v) for v in _rc["values"]) if _rc.get("values")
@@ -796,7 +832,7 @@ def run_agent_stream(user, conversation_id: Optional[str], message: str,
         # Persist as a normal assistant turn
         try:
             assistant_msg.content = hit["answer"]
-            assistant_msg.sources = hit.get("sources") or []
+            assistant_msg.sources = to_json_safe(hit.get("sources") or [])
             assistant_msg.models_used = hit.get("models_used") or []
             assistant_msg.scores = hit.get("scores") or {}
             assistant_msg.save(update_fields=["content", "sources", "models_used", "scores"])
@@ -969,14 +1005,14 @@ def run_agent_stream(user, conversation_id: Optional[str], message: str,
         # an empty assistant turn with no citations.
         try:
             assistant_msg.content = full
-            assistant_msg.sources = state.get("sources") or []
+            assistant_msg.sources = to_json_safe(state.get("sources") or [])
             assistant_msg.models_used = state.get("models_used") or []
             if state.get("attachments"):
                 kept = [a for a in (assistant_msg.attachments or [])
                         if isinstance(a, dict) and a.get("type") == "clarification"]
-                assistant_msg.attachments = list(state["attachments"]) + kept
+                assistant_msg.attachments = to_json_safe(list(state["attachments"]) + kept)
             if state.get("scores"):
-                assistant_msg.scores = state["scores"]
+                assistant_msg.scores = to_json_safe(state["scores"])
             assistant_msg.save(update_fields=[
                 "content", "sources", "models_used", "attachments", "scores",
             ])

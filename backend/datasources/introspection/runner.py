@@ -25,6 +25,8 @@ from datasources.connectors import get_connector
 logger = logging.getLogger(__name__)
 
 
+from common.jsonsafe import to_json_safe
+
 def _upsert_schema_table(datasource: DataSource,
                          schema_name: str,
                          table_name: str) -> SchemaTable:
@@ -131,7 +133,7 @@ def sync_datasource_schema(datasource: DataSource,
                             is_primary_key=c.get("is_primary_key", False),
                             is_foreign_key=c.get("is_foreign_key", False),
                             foreign_key_ref=c.get("foreign_key_ref", ""),
-                            statistics=c["statistics"],
+                            statistics=to_json_safe(c["statistics"]),
                         )
                         for c in enriched_cols
                     ]
@@ -154,6 +156,8 @@ def sync_datasource_schema(datasource: DataSource,
                     first_stats = stats or {}
                     if first_stats.get("row_count") is not None:
                         table_obj.row_count = first_stats["row_count"]
+                    elif inspection.get("row_count") is not None:
+                        table_obj.row_count = inspection["row_count"]
 
                     # Build the intelligence payload
                     # Merge, don't replace: keep what enrichment and upload
@@ -168,7 +172,7 @@ def sync_datasource_schema(datasource: DataSource,
                             fresh["gotchas"] = sorted(set(fresh.get("gotchas") or []) | set(v or []))
                         elif k not in fresh or fresh[k] in (None, [], {}, ""):
                             fresh[k] = v
-                    table_obj.intelligence = fresh
+                    table_obj.intelligence = to_json_safe(fresh)
                     # Semantic embedding for retrieval (pgvector)
                     try:
                         table_obj.embedding = _embed_table(table_obj, inspection)
@@ -392,7 +396,7 @@ def _mark_enrichment(table: SchemaTable, status: str, detail: str = "") -> None:
     intel = table.intelligence or {}
     intel["enrichment"] = {"status": status, "detail": detail[:300],
                            "at": timezone.now().isoformat()}
-    table.intelligence = intel
+    table.intelligence = to_json_safe(intel)
     SchemaTable.objects.filter(pk=table.pk).update(intelligence=intel)
 
 
@@ -509,13 +513,22 @@ def _enrich_descriptions(table: SchemaTable, force: bool = False) -> bool:
         "model": getattr(model, "name", "") or getattr(model, "model_id", ""),
         "at": timezone.now().isoformat(),
     }
-    table.intelligence = intelligence
+    table.intelligence = to_json_safe(intelligence)
+    # The AI call can take a while; the table may have been removed
+    # meanwhile (re-sync, or the data source deleted). Skip quietly.
+    if not SchemaTable.objects.filter(pk=table.pk).exists():
+        logger.info("Table %s.%s was removed during enrichment; skipped",
+                    table.schema_name, table.table_name)
+        return False
+    table.save(update_fields=["description", "intelligence"])
+    # Meanings changed: rebuild the table's and its columns' fingerprints
+    # from names + meanings + real values.
     try:
-        table.embedding = _embed_table_text(table.table_name, table.description or "", col_names)
+        from datasources.column_index import refresh_table
+        refresh_table(table)
     except Exception:
-        logger.warning("Re-embed after enrichment failed for %s.%s",
+        logger.warning("Fingerprint refresh failed for %s.%s",
                        table.schema_name, table.table_name, exc_info=True)
-    table.save(update_fields=["description", "intelligence", "embedding"])
     logger.info("Enriched %s.%s: %d/%d columns described",
                 table.schema_name, table.table_name, len(meanings), len(col_names))
     return True
@@ -564,12 +577,11 @@ def _embed_table_text(table_name: str, description: str,
 
 def _embed_table(table_obj, inspection) -> list:
     """Semantic embedding of the table so pgvector can match user questions
-    to the right table without keyword matching."""
-    return _embed_table_text(
-        table_obj.table_name,
-        table_obj.description or "",
-        [c["name"] for c in inspection.get("columns") or []],
-    )
+    to the right table. Built from names, meanings AND real example values
+    (same text as after enrichment, so a re-sync never downgrades it)."""
+    from agents.llm_factory import get_embedding_model
+    from datasources.column_index import table_profile
+    return get_embedding_model().embed_query(table_profile(table_obj))
 
 
 def _enrichment_role() -> str:

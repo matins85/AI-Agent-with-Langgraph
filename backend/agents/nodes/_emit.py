@@ -13,6 +13,8 @@ from django.utils import timezone
 from conversations.models import AgentStep, StepStatus
 
 
+from common.jsonsafe import to_json_safe
+
 def emit_step(state: Dict[str, Any], node_name: str, summary: str = "", **extra):
     """Append a streaming step event to the state's events list."""
     state.setdefault("events", []).append({
@@ -45,7 +47,7 @@ def finish_step(state: Dict[str, Any], node_name: str, status: str = "complete",
                 node_name=node_name,
                 status=status,
                 summary=summary,
-                details=details or {},
+                details=to_json_safe(details or {}),
                 completed_at=timezone.now(),
             )
         except Exception:
