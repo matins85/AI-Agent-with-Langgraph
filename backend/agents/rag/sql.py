@@ -288,6 +288,7 @@ def generate_sql(
         p = _assemble(tables[:1], True, 0)
         return _truncate_tokens(p, budget), tables[:1]
 
+    tables = _order_by_links(tables)
     budget = _sql_prompt_budget(model)
     prompt, used_tables = _fit(budget)
     if len(used_tables) < len(tables):
@@ -296,7 +297,19 @@ def generate_sql(
     if len(used_tables) < len(tables) or _tokens(prompt) > 0.9 * budget:
         print(f"[sql] prompt fitted to ~{_tokens(prompt)} tokens "
               f"(budget {budget}, tables {len(used_tables)}/{len(tables)})", flush=True)
+    dropped = [t["table"] for t in tables if t not in used_tables]
     tables = used_tables
+    try:
+        from agents.trace import note as _tn0
+        kept = ", ".join(t["table"] for t in tables)
+        _tn0(f"query writer given tables: {kept}" + (f" (left out to fit: {', '.join(dropped)})" if dropped else ""))
+        link_bits = []
+        for t in tables:
+            for l in (t.get("intelligence") or {}).get("relationships") or []:
+                link_bits.append(f"{t['table']}.{l.get('column')}->{l.get('to_table')}")
+        _tn0("links it can join through: " + (", ".join(link_bits[:15]) or "NONE"))
+    except Exception:
+        pass
 
     from agents import llm_call
     from agents.trace import note
@@ -318,7 +331,10 @@ def generate_sql(
                         "rate_limited": _is_too_large(exc2)}
         else:
             logger.exception("SQL generation failed")
-            return {"success": False, "error": _friendly_llm_error(exc)}
+            # A provider limit is not a badly written query: mark it, so
+            # nothing re-sends another full request into the same limit.
+            return {"success": False, "error": _friendly_llm_error(exc),
+                    "rate_limited": _is_too_large(exc)}
 
     assumptions = _extract_assumptions(raw)
     sql = _extract_sql(raw)
@@ -380,7 +396,7 @@ def generate_sql(
         }
 
     from agents.trace import note as _tn
-    _tn(f"query for {datasource.name}: {' '.join(sql.split())[:220]}")
+    _tn(f"query for {datasource.name}: {' '.join(sql.split())[:1500]}")
     if assumptions:
         _tn(f"assumptions: {assumptions[:200]}")
 
@@ -474,6 +490,13 @@ def execute_sql(
 
         result = connector.execute(sql, parameters, limit=limit)
         result.update(success=True, operation=op)
+        try:
+            from agents.trace import note as _tn
+            rows = result.get("rows") or []
+            cols = result.get("columns") or (list(rows[0].keys()) if rows and isinstance(rows[0], dict) else [])
+            _tn(f"query result: {result.get('rowcount', len(rows))} rows; columns: {', '.join(map(str, cols))[:300]}")
+        except Exception:
+            pass
         return result
     except Exception as exc:
         msg = str(exc)
@@ -641,6 +664,32 @@ def _link_lines(intel: Dict[str, Any], limit: int = 8) -> List[str]:
     return out
 
 
+def _order_by_links(tables: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Order tables for the prompt so that, when not all of them fit, the
+    ones that are cut are the least useful: start from the best match,
+    then take tables linked (verified links) to tables already taken,
+    best score first, and only then unlinked tables. A weak match that
+    connects to nothing is left out before a table the best match points
+    to. Uses only the stored links and scores."""
+    if len(tables) < 3:
+        return tables
+    from datasources.relationships import linked_table_ids
+    by_id = {t["table_id"]: t for t in tables}
+    links = {t["table_id"]: set(linked_table_ids(t.get("intelligence") or {})) for t in tables}
+    ordered, taken = [tables[0]], {tables[0]["table_id"]}
+    rest = list(tables[1:])
+    while rest:
+        nxt = next((t for t in rest
+                    if t["table_id"] in set().union(*(links[i] for i in taken))
+                    or links[t["table_id"]] & taken), None)
+        if nxt is None:
+            break
+        ordered.append(nxt)
+        taken.add(nxt["table_id"])
+        rest.remove(nxt)
+    return ordered + [t for t in rest if t["table_id"] in by_id]
+
+
 def _outside_link_lines(intel: Dict[str, Any], shown_ids, limit: int = 4,
                         max_cols: int = 12) -> List[str]:
     """For links that point at a table NOT in the prompt, list that
@@ -654,10 +703,22 @@ def _outside_link_lines(intel: Dict[str, Any], shown_ids, limit: int = 4,
         if not tid or tid in seen or len(out) >= limit:
             continue
         seen.add(tid)
-        cols = list(SchemaColumn.objects.filter(table_id=tid)
-                    .values_list("name", "data_type", "description")[:max_cols])
-        if not cols:
+        rows = list(SchemaColumn.objects.filter(table_id=tid)
+                    .values_list("name", "data_type", "description", "statistics"))
+        if not rows:
             continue
+
+        def _readable_first(r):
+            # Columns whose stored values are words (names, labels) and
+            # mostly distinct come first: they are what a person would
+            # use to name a record. Judged from the values, not names.
+            st = r[3] or {}
+            vals = [str(v) for v in (st.get("sample_values") or st.get("top_values")
+                    or list((st.get("distribution") or {}).keys()) or [])[:20]]
+            wordy = sum(any(ch.isalpha() for ch in v) for v in vals) / len(vals) if vals else 0
+            distinct = st.get("distinct_count") or 0
+            return (-round(wordy, 1), -distinct)
+        cols = [r[:3] for r in sorted(rows, key=_readable_first)[:max_cols]]
         tgt = f"{l['to_schema']}.{l['to_table']}" if l.get("to_schema") else l["to_table"]
         desc = "; ".join(f"{n} {t}" + (f" ({d[:50]})" if d else "") for n, t, d in cols)
         out.append(f"    - {tgt}: {desc}")

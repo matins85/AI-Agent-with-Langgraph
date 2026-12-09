@@ -681,6 +681,17 @@ def _render_context(state: AgentState) -> str:
                     f"[Doc: {item['document_title']}, p.{item.get('page_number', '?')}]\n"
                     f"{item['content']}"
                 )
+        if ctx["kind"] == "sql_plan" and not any(
+                (e.get("result") or {}).get("success") for e in state.get("executed_queries") or []):
+            errs = [str(i.get("error")) for i in ctx.get("items") or []
+                    if not i.get("success") and i.get("error") and not i.get("needs_clarification")]
+            if errs:
+                parts.append(
+                    f"[The data could NOT be looked up this time: {errs[0][:300]} "
+                    "Tell the user plainly that you couldn't look it up and why, in everyday "
+                    "words, and that they can ask again. Do NOT say the data doesn't exist or "
+                    "that you have no information about it — that is not known.]"
+                )
         # NOTE: sql_plan entries are intentionally NOT fed to the LLM.
         # The LLM must never see the raw SQL — it should only ever reason
         # over the RESULTS (added below from executed_queries). Showing it

@@ -419,7 +419,7 @@ AGENT_ENRICHMENT_ROLE = os.environ.get("AGENT_ENRICHMENT_ROLE", "vision")
 # question; if the ROUTING model is briefly busy (e.g. a background
 # enrichment job on the same local model), we don't want the question to
 # hang. On timeout the agent falls back to treating it as a data question.
-AGENT_ROUTING_TIMEOUT_S = _env_int("AGENT_ROUTING_TIMEOUT_S", 20)
+AGENT_ROUTING_TIMEOUT_S = _env_int("AGENT_ROUTING_TIMEOUT_S", 60)
 
 # Mutation safety
 AGENT_REQUIRE_APPROVAL_FOR_MUTATIONS = _env_bool("AGENT_REQUIRE_APPROVAL_FOR_MUTATIONS", True)
