@@ -1,5 +1,5 @@
 from django.contrib import admin, messages
-from .models import DataSource, SchemaTable, SchemaColumn, DataSourceGotcha, ValueAlias
+from .models import DataSource, SchemaTable, SchemaColumn, DataSourceGotcha, ValueAlias, MapLayer
 
 
 class HasFingerprintFilter(admin.SimpleListFilter):
@@ -107,3 +107,44 @@ class ValueAliasAdmin(admin.ModelAdmin):
     list_filter = ("source",)
     search_fields = ("alias", "column__name", "column__table__table_name")
     raw_id_fields = ("column", "created_by")
+
+
+
+from django import forms
+
+
+class MapLayerForm(forms.ModelForm):
+    """Upload a GeoJSON file instead of pasting JSON."""
+    upload = forms.FileField(required=False, help_text="A .geojson / .json file of area boundaries.")
+
+    class Meta:
+        model = MapLayer
+        fields = ("name", "source", "is_active")
+
+    def clean(self):
+        data = super().clean()
+        f = data.get("upload")
+        if f:
+            import json
+            from .geo import to_feature_collection, text_properties
+            try:
+                fc = to_feature_collection(json.load(f))
+            except Exception as exc:
+                raise forms.ValidationError(f"Not a valid GeoJSON file: {exc}")
+            self.instance.geojson = fc
+            self.instance.name_properties = text_properties(fc)
+            self.instance.feature_count = len(fc["features"])
+            if not data.get("source"):
+                self.instance.source = f.name
+        elif not self.instance.pk:
+            raise forms.ValidationError("Upload a GeoJSON file.")
+        return data
+
+
+@admin.register(MapLayer)
+class MapLayerAdmin(admin.ModelAdmin):
+    """Area boundaries used to shade regions on maps."""
+    form = MapLayerForm
+    list_display = ("name", "feature_count", "name_properties", "is_active", "created_at")
+    list_filter = ("is_active",)
+    search_fields = ("name", "source")

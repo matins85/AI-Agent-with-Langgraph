@@ -60,6 +60,7 @@ class MutationHandler(Protocol):
 # ==========================================================================
 class DocumentHandler:
     target_type = "document"
+    actions = {"delete"}
 
     def list_candidates(self, state):
         from documents.models import Document
@@ -83,7 +84,7 @@ class DocumentHandler:
         matches = [c for c in cands if hint in c["title"].lower()]
         if len(matches) == 1:
             return matches[0]
-        # Number: "the first one", "number 2", "2"
+        # A plain number in the reply picks from the list shown
         num = _parse_ordinal(hint)
         if num is not None and 1 <= num <= len(cands):
             return cands[num - 1]
@@ -115,6 +116,7 @@ class DocumentHandler:
 
 class DatasourceHandler:
     target_type = "datasource"
+    actions = {"delete", "disable", "enable"}
 
     def list_candidates(self, state):
         from datasources.models import DataSource
@@ -171,6 +173,7 @@ class DatasourceHandler:
 
 class ConversationHandler:
     target_type = "conversation"
+    actions = {"delete", "archive"}
 
     def list_candidates(self, state):
         from conversations.models import Conversation
@@ -225,23 +228,45 @@ class DbRowHandler:
     """Fallback — rows in the user's connected database. Uses the existing
     SQL generate/execute pipeline."""
     target_type = "db_row"
+    actions = {"insert", "update", "delete"}
 
     def list_candidates(self, state):
         # For DB rows we don't pre-list — the user's intent usually includes
-        # the filter ("delete users where plan=trial"). If classification says
+        # the condition (which records to change). If classification says
         # we need candidates, we run a SELECT built from the classification's
         # target_hint. See resolve_target below.
         return []
 
     def resolve_target(self, state, classification):
         from agents.rag.sql import generate_sql
-        plan = generate_sql(
-            state.get("reformulated_message") or state.get("raw_message", ""),
-            mode="write",
-        )
-        if plan.get("success"):
-            return {"plan": plan}
-        return None
+        from agents.rag.vector import find_relevant_tables
+        question = state.get("reformulated_message") or state.get("raw_message", "")
+        if classification.get("value_changes"):
+            question += "\n(Values given by the user: " + json.dumps(classification["value_changes"]) + ")"
+        tables = find_relevant_tables(question, limit=6, user_id=state.get("user_id"),
+                                      datasource_ids=state.get("datasource_ids"),
+                                      subjects=(state.get("question_plan") or {}).get("subjects") or [])
+        if not tables:
+            return {"error": "I couldn't find which of your data this change applies to."}
+        from datasources.models import DataSource
+        ds = DataSource.objects.filter(pk=tables[0]["datasource_id"]).first()
+        if ds is not None and ds.type not in ("postgres", "mysql", "mssql", "sqlite"):
+            return {"error": f"Making changes to {ds.get_type_display()} data isn't supported yet."}
+        plan = generate_sql(question, mode="write", tables=tables,
+                            question_plan=state.get("question_plan") or {})
+        if plan.get("needs_clarification"):
+            return {"clarify": plan}
+        if not plan.get("success"):
+            return {"error": plan.get("error") or "I couldn't work out the change to make."}
+        op = plan.get("operation")
+        if op not in ("insert", "update", "delete"):
+            return {"error": "That request didn't turn into a change I can make."}
+        sql_upper = " ".join(plan["sql"].upper().split())
+        if op in ("update", "delete") and " WHERE " not in f" {sql_upper} " \
+                and classification.get("scope") != "all":
+            return {"error": "That change would affect every record. Say which records, "
+                             "or say clearly that you mean all of them."}
+        return {"plan": plan}
 
     def preview(self, action_payload):
         from agents.rag.sql import execute_sql
@@ -288,37 +313,41 @@ HANDLERS: Dict[str, MutationHandler] = {
 # ==========================================================================
 # Classifier — one LLM call to parse the mutation request
 # ==========================================================================
-_CLASSIFIER_PROMPT = """You decide how to handle a user's change request.
+_CLASSIFIER_PROMPT = """You decide how to handle a user's request to change something.
 
-User message: "{message}"
-
-Context the user has available:
+User request: "{message}"
+{recent}
+What exists:
 - Uploaded documents: {n_documents}
-- Connected datasources: {n_datasources}
+- Connected data sources: {n_datasources}
 - Prior conversations: {n_conversations}
 
 Respond with ONE JSON object and nothing else:
 {{
-  "action": "delete" | "update" | "insert" | "archive" | "disable" | "enable" | "unknown",
+  "action": "insert" | "update" | "delete" | "archive" | "disable" | "enable" | "unknown",
   "target_type": "document" | "datasource" | "conversation" | "db_row" | "unknown",
-  "target_hint": "<the title/name/id the user named, or empty if none>",
+  "target_hint": "<the name/title/id or description of WHICH item(s), copied from the user, or empty>",
   "scope": "one" | "many" | "all" | "unknown",
-  "value_changes": null,
+  "value_changes": {{"<what>": "<new value>"}} or null,
   "clarity": "ready" | "needs_target" | "needs_scope" | "needs_value" | "unclear",
-  "clarification_question": "<short question for the user if clarity is not 'ready'>"
+  "clarification_question": "<short plain question for the user if clarity is not 'ready'>"
 }}
 
-Rules:
-- Pick the smallest, most specific target_type that fits.
-  "delete a PDF"            → document
-  "delete the chatbot db"   → datasource
-  "clear old chats"         → conversation
-  "delete trial users"      → db_row (needs their user table)
-- target_hint is COPIED FROM THE USER, do NOT invent names.
-- If the user didn't name a specific target, target_hint = "" and clarity = "needs_target".
-- If the user said "all" / "every" / "clear everything" of a category,
-  scope = "all" and clarity may be "ready" (we'll still ask for approval).
-- If you can't tell what they want, clarity = "unclear" and provide a clarification_question.
+How to decide:
+- target_type: "document", "datasource" and "conversation" are items of this
+  app itself (files the user uploaded, databases they connected, their chat
+  history). "db_row" is records INSIDE the user's own data (adding, editing
+  or removing rows/documents in their connected data or uploaded tables).
+- action: insert = add/create new records; update = change existing ones;
+  delete = remove. Use the others only when the user asks for exactly that.
+- value_changes: every value the user gave for the new or changed record(s),
+  in their words. For insert/update, if a value needed to do it is missing,
+  clarity = "needs_value" and ask for it.
+- target_hint is COPIED from the user; never invent names or ids. If they
+  didn't say which item(s) for an update/delete, target_hint = "" and
+  clarity = "needs_target" (for db_row a described condition counts as saying which).
+- scope = "all" only when the user clearly means every item of that kind.
+- If you can't tell what they want, clarity = "unclear" with a question.
 - JSON ONLY. No prose, no code fences."""
 
 
@@ -346,7 +375,16 @@ def _classify(state: Dict[str, Any]) -> Dict[str, Any]:
         return _unclear("No model available for mutation classification.")
 
     try:
-        resp = llm.invoke(_CLASSIFIER_PROMPT.format(message=message, **counts))
+        from agents import llm_call
+        from agents.nodes.fast_router import _with_output_cap
+        llm = _with_output_cap(llm, 700)
+        recent = [r for r in ((state.get("question_plan") or {}).get("recent") or []) if r.get("text")][-4:]
+        recent_block = ("\nRecent conversation (the request may answer a question the assistant "
+                        "asked, or refer to items listed earlier):\n"
+                        + "\n".join(f"  {'User' if r.get('role') == 'user' else 'Assistant'}: {r['text'][:400]}"
+                                     for r in recent) + "\n") if recent else ""
+        resp = llm_call.invoke(llm, _CLASSIFIER_PROMPT.format(message=message, recent=recent_block, **counts),
+                               "change planning")
         raw = resp.content if hasattr(resp, "content") else str(resp)
         parsed = _parse_json(raw)
     except Exception as exc:
@@ -355,6 +393,8 @@ def _classify(state: Dict[str, Any]) -> Dict[str, Any]:
 
     # Validate and backfill defaults
     allowed_actions = {"delete","update","insert","archive","disable","enable","unknown"}
+    if not isinstance(parsed.get("value_changes"), dict):
+        parsed["value_changes"] = None
     allowed_targets = {"document","datasource","conversation","db_row","unknown"}
     allowed_clarity = {"ready","needs_target","needs_scope","needs_value","unclear"}
 
@@ -409,6 +449,18 @@ def mutation_planner(state: Dict[str, Any]) -> Dict[str, Any]:
                 "clarification_candidates": [],
             }
 
+        # ---- Action this kind of item supports? Say so before any approval ----
+        if action not in getattr(handler, "actions", {action}):
+            can = ", ".join(sorted(getattr(handler, "actions", [])))
+            return {
+                "needs_approval": False,
+                "needs_clarification": True,
+                "clarification_reason": (
+                    f"I can't {action} a {target_type} from the chat. "
+                    f"For a {target_type} I can: {can}."),
+                "clarification_candidates": [],
+            }
+
         # ---- NEEDS TARGET: show candidates ----
         if clarity == "needs_target" or (clarity == "ready"
                                          and target_type != "db_row"
@@ -437,6 +489,14 @@ def mutation_planner(state: Dict[str, Any]) -> Dict[str, Any]:
 
         # ---- READY: resolve target + build approval ----
         resolved = handler.resolve_target(s, classification)
+        if isinstance(resolved, dict) and resolved.get("error"):
+            return {"needs_approval": False, "needs_clarification": True,
+                    "clarification_reason": resolved["error"], "clarification_candidates": []}
+        if isinstance(resolved, dict) and resolved.get("clarify"):
+            c = resolved["clarify"]
+            return {"needs_approval": False, "needs_clarification": True,
+                    "clarification_reason": f"What do you mean by \"{c.get('term')}\"?",
+                    "clarification_candidates": [{"title": o} for o in (c.get("options") or [])]}
         if resolved is None:
             # Classifier said ready but we couldn't match anything.
             # Fall back to listing candidates.
@@ -479,24 +539,74 @@ def mutation_planner(state: Dict[str, Any]) -> Dict[str, Any]:
             status="pending",
         )
 
-        s.setdefault("events", []).append({
-            "type": "approval_required",
-            "approval_id": str(approval.id),
-            "action_type": approval.action_type,
-            "target": approval.target,
-            "planned_query": payload if target_type != "db_row" else payload["sql"],
-            "affected_rows_preview": preview.get("rows") or [],
-            "estimated_affected_count": preview.get("rowcount"),
-        })
+        s.setdefault("events", []).append(approval_event(approval))
 
         return {
-            "mutation_plan": {"target_type": target_type, "payload": payload},
+            "mutation_plan": {
+                "target_type": target_type, "payload": payload,
+                "summary": {
+                    "action": action, "target_type": target_type, "target": target_label,
+                    "values": classification.get("value_changes"),
+                    "count": preview.get("rowcount"),
+                    "preview": (preview.get("rows") or [])[:5],
+                    "assumptions": (resolved.get("plan") or {}).get("assumptions")
+                    if isinstance(resolved, dict) else None,
+                },
+            },
             "approval_id": str(approval.id),
             "needs_approval": True,
             "estimated_rowcount": preview.get("rowcount"),
         }
 
     return run_node("mutation_planner", "Understanding the change", _work, state)
+
+
+# ==========================================================================
+# What the approval card shows (also used when messages are reloaded)
+# ==========================================================================
+_VERB = {"insert": "Add", "update": "Change", "delete": "Remove",
+         "archive": "Archive", "disable": "Turn off", "enable": "Turn on"}
+
+
+def describe_approval(approval) -> str:
+    """One plain sentence describing the pending change."""
+    target_type, _, action = (approval.action_type or "").partition(":")
+    verb = _VERB.get(action, action.capitalize() or "Change")
+    try:
+        payload = json.loads(approval.planned_query or "{}")
+    except ValueError:
+        payload = {}
+    n = approval.estimated_affected_count
+    if target_type == "db_row":
+        where = (approval.target or "").split(":", 1)[0]
+        what = (f"{n} record{'s' if n != 1 else ''}" if isinstance(n, int) and action != "insert"
+                else "a new record" if action == "insert" else "records")
+        return f"{verb} {what} in {where}." if where else f"{verb} {what}."
+    name = payload.get("name") or payload.get("title") or payload.get("id") or ""
+    return f"{verb} the {target_type} \"{name}\"." if name else f"{verb} a {target_type}."
+
+
+def approval_event(approval) -> Dict[str, Any]:
+    target_type, _, action = (approval.action_type or "").partition(":")
+    try:
+        payload = json.loads(approval.planned_query or "{}")
+    except ValueError:
+        payload = {}
+    technical = payload.get("sql") if target_type == "db_row" else json.dumps(payload, indent=2, default=str)
+    return {
+        "type": "approval_required",
+        "approval_id": str(approval.id),
+        "action_type": approval.action_type,
+        "action": action,
+        "target_type": target_type,
+        "target": approval.target,
+        "description": describe_approval(approval),
+        "planned_query": approval.user_edit or technical or "",
+        "editable": target_type == "db_row",
+        "affected_rows_preview": approval.affected_rows_preview or [],
+        "estimated_affected_count": approval.estimated_affected_count,
+        "status": approval.status,
+    }
 
 
 # ==========================================================================
@@ -541,26 +651,11 @@ def execute_mutation(state: Dict[str, Any]) -> Dict[str, Any]:
 # ==========================================================================
 # Helpers
 # ==========================================================================
-_ORDINALS = {
-    "first": 1, "1st": 1, "one": 1,
-    "second": 2, "2nd": 2, "two": 2,
-    "third": 3, "3rd": 3, "three": 3,
-    "fourth": 4, "4th": 4, "four": 4,
-    "fifth": 5, "5th": 5, "five": 5,
-    "last": -1,
-}
-
-
 def _parse_ordinal(hint: str) -> Optional[int]:
-    """Turn 'the first one' / '2' / 'second' into an int, else None."""
-    h = hint.lower().strip()
-    for word, n in _ORDINALS.items():
-        if word in h:
-            return n
-    m = re.search(r"\b(\d+)\b", h)
-    if m:
-        return int(m.group(1))
-    return None
+    """A plain number in the reply ("2", "number 3") picks that item from
+    the list shown. Words are left to the model's target_hint."""
+    m = re.search(r"\b(\d+)\b", (hint or ""))
+    return int(m.group(1)) if m else None
 
 
 def _parse_json(text: str) -> Dict[str, Any]:

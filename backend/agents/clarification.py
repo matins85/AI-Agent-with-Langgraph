@@ -7,9 +7,11 @@ Flow:
      the pending question on the assistant message (attachments).
   3. On the user's next message we try to read it as an answer: an option
      number, an option's text, or another real value of that column.
-     If it is an answer we save the meaning (ValueAlias) so nobody is asked
-     again, and re-run the ORIGINAL question. If it isn't, we treat the
-     message as a new question.
+     If it is an answer it is used in this conversation (and saved as a
+     ValueAlias for other conversations only if AGENT_REMEMBER_MEANINGS is on) so nobody is asked
+     again in this conversation, and re-run the ORIGINAL question. If it
+     isn't a clear pick, the understanding step decides by meaning whether
+     it answers the question, asks about it, or is a new request.
 """
 from __future__ import annotations
 
@@ -90,9 +92,10 @@ def _read_answer(reply: str, pending: Dict[str, Any]) -> List[str]:
 def resolve_pending(conversation, reply: str, user, exclude_message_id=None) -> Optional[Dict[str, Any]]:
     """If the last assistant message asked a clarification, try to resolve it.
 
-    Returns {"question", "term", "values"} when the reply answered it,
-    {"dismissed": True} when it didn't (the reply is a new question),
-    or None when nothing was pending."""
+    Returns {"question", "term", "values"} when the reply clearly picked
+    one of the offered options, {"undecided": True, ...} when it didn't
+    (the understanding step then decides by meaning whether it answers
+    the question or is a new request), or None when nothing was pending."""
     from conversations.models import Message, MessageRole
     last = (Message.objects.filter(conversation=conversation, role=MessageRole.ASSISTANT)
             .exclude(pk=exclude_message_id).order_by("-created_at").first())
@@ -109,48 +112,123 @@ def resolve_pending(conversation, reply: str, user, exclude_message_id=None) -> 
     if pending.get("kind") == "source":
         ids = [pending.get("source_ids", {}).get(v) for v in values]
         ids = [i for i in ids if i]
-        attachments[idx] = {**pending, "resolved": True,
-                            "outcome": "answered" if ids else "dismissed", "values": values}
+        if not ids:
+            # Not a clear pick: the understanding step decides by meaning.
+            return _undecided(last, idx, pending)
+        attachments[idx] = {**pending, "resolved": True, "outcome": "answered", "values": values}
         last.attachments = attachments
         last.save(update_fields=["attachments"])
-        if not ids:
-            return {"dismissed": True}
         return {"question": pending.get("question") or "", "term": None,
                 "values": [], "datasource_ids": ids}
     if not values:
-        # Not one of the options. A short reply is most likely the user
-        # explaining what they meant; a longer one is a new question.
-        # (Decided by length only — setting CLARIFY_REPLY_MAX_WORDS.)
-        from django.conf import settings
-        max_words = int(getattr(settings, "CLARIFY_REPLY_MAX_WORDS", 8))
-        if len(reply.split()) <= max_words and pending.get("question"):
-            attachments[idx] = {**pending, "resolved": True, "outcome": "explained",
-                                "meaning": reply}
-            last.attachments = attachments
-            last.save(update_fields=["attachments"])
-            return {"question": pending["question"], "term": pending.get("term"),
-                    "values": [], "meaning": reply.strip()}
-        attachments[idx] = {**pending, "resolved": True, "outcome": "dismissed"}
-        last.attachments = attachments
-        last.save(update_fields=["attachments"])
-        return {"dismissed": True}
+        # Not one of the options: whether it answers the question or is a
+        # new request is decided by meaning in the understanding step.
+        return _undecided(last, idx, pending)
 
-    if pending.get("column_id"):
-        try:
-            from datasources.models import ValueAlias
-            from datasources.value_hints import normalize
-            ValueAlias.objects.update_or_create(
-                column_id=pending["column_id"], alias=normalize(pending.get("term", "")),
-                defaults={"values": values, "source": "user",
-                          "created_by": user if getattr(user, "pk", None) else None},
-            )
-        except Exception:
-            logger.warning("Could not save confirmed meaning", exc_info=True)
+    _remember_meaning(pending, values, user)
     attachments[idx] = {**pending, "resolved": True, "outcome": "answered", "values": values}
     last.attachments = attachments
     last.save(update_fields=["attachments"])
     return {"question": pending.get("question") or "", "term": pending.get("term"),
             "values": values}
+
+
+def _remember_meaning(pending: Dict[str, Any], values: List[str], user) -> None:
+    """Save what the user said a word means, for OTHER conversations too.
+    Off unless AGENT_REMEMBER_MEANINGS is on: by default an answer is used
+    only inside the conversation where it was given."""
+    from django.conf import settings
+    if not getattr(settings, "AGENT_REMEMBER_MEANINGS", False) or not pending.get("column_id"):
+        return
+    try:
+        from datasources.models import ValueAlias
+        from datasources.value_hints import normalize
+        ValueAlias.objects.update_or_create(
+            column_id=pending["column_id"], alias=normalize(pending.get("term", "")),
+            defaults={"values": values, "source": "user",
+                      "created_by": user if getattr(user, "pk", None) else None},
+        )
+    except Exception:
+        logger.warning("Could not save confirmed meaning", exc_info=True)
+
+
+def _undecided(last, idx, pending) -> Dict[str, Any]:
+    """The reply wasn't a clear pick. Nothing is changed yet; the
+    understanding step reads the reply and decides what it is."""
+    return {"undecided": True, "message_id": str(last.pk), "index": idx,
+            "pending": pending, "asked": clarification_text(pending)}
+
+
+def finalize_pending(undecided: Dict[str, Any], reply_kind: str, picked: List[str],
+                     reply: str, user, carry_to_message_id=None) -> Optional[Dict[str, Any]]:
+    """Close the waiting question using the understanding step's decision.
+
+    reply_kind: "answer" (it gives what was asked), "follow_up" (it asks
+    something about the question first — the question moves to this
+    turn's reply so the user can still answer it next), "new_request"
+    (something else; the question is closed) or "none" (left as is).
+    picked: the offered options the user chose, as the model read them.
+    Returns the resumed clarification when the message answered it."""
+    from conversations.models import Message
+    pending = undecided.get("pending") or {}
+    try:
+        last = Message.objects.get(pk=undecided.get("message_id"))
+        attachments = list(last.attachments or [])
+        idx = int(undecided.get("index"))
+        if idx >= len(attachments) or attachments[idx].get("resolved"):
+            return None
+    except Exception:
+        logger.warning("Pending question no longer found", exc_info=True)
+        return None
+
+    def _save(update):
+        attachments[idx] = {**pending, "resolved": True, **update}
+        last.attachments = attachments
+        last.save(update_fields=["attachments"])
+
+    if reply_kind == "new_request":
+        _save({"outcome": "dismissed"})
+        return None
+    if reply_kind == "follow_up":
+        if carry_to_message_id:
+            try:
+                nxt = Message.objects.get(pk=carry_to_message_id)
+                nxt.attachments = list(nxt.attachments or []) + [dict(pending, resolved=False)]
+                nxt.save(update_fields=["attachments"])
+                _save({"outcome": "followed_up"})
+            except Exception:
+                logger.warning("Could not carry the question forward", exc_info=True)
+        return None
+    if reply_kind != "answer":
+        return None   # no clear decision: leave the question as it was
+
+    options = pending.get("options") or []
+    by_norm = {_norm(o): o for o in options}
+    chosen = []
+    for p in picked or []:
+        o = by_norm.get(_norm(str(p)))
+        if o and o not in chosen:
+            chosen.append(o)
+
+    if pending.get("kind") == "source":
+        ids = [pending.get("source_ids", {}).get(v) for v in chosen]
+        ids = [i for i in ids if i]
+        _save({"outcome": "answered" if ids else "explained", "values": chosen,
+               "meaning": reply.strip()})
+        out = {"question": pending.get("question") or "", "term": None,
+               "values": [], "meaning": "" if ids else reply.strip()}
+        if ids:
+            out["datasource_ids"] = ids
+        return out
+
+    if chosen:
+        _remember_meaning(pending, chosen, user)
+        _save({"outcome": "answered", "values": chosen})
+        return {"question": pending.get("question") or "", "term": pending.get("term"),
+                "values": chosen}
+    _save({"outcome": "explained", "meaning": reply.strip()})
+    return {"question": pending.get("question") or "", "term": pending.get("term"),
+            "values": [], "meaning": reply.strip()}
 
 
 def question_with_answer(resumed: Dict[str, Any]) -> str:

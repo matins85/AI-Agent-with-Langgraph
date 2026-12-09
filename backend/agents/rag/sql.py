@@ -584,7 +584,13 @@ def _understanding_block(plan: Dict[str, Any], datasource_id: str) -> str:
                      (f" ({vis.get('kind')})" if vis.get("kind") else "") +
                      ": return aggregated data shaped for plotting — one label/category or "
                      "time column plus numeric value column(s) (or label, group, value for "
-                     "several series) — not raw records; keep it to a readable number of points")
+                     "several series) — not raw records; keep it to a readable number of points. "
+                     "If the visual is a map, return what the map needs instead: one row per "
+                     "place/area with a readable name, any value to show, and its location — "
+                     "latitude and longitude columns, or the shape/geometry column (as GeoJSON "
+                     "text where the database supports it, e.g. ST_AsGeoJSON for PostGIS), or "
+                     "the area-name column when areas should be shaded by name; for movement "
+                     "between places include both ends' coordinates")
     if plan.get("breakdown"):
         lines.append("  compare/group by: " + plan["breakdown"] +
                      "  <- group by the column that holds THIS grouping, not by individual records")
@@ -592,6 +598,12 @@ def _understanding_block(plan: Dict[str, Any], datasource_id: str) -> str:
     if lines:
         out = ("How the question was understood (use it to pick tables, joins and "
                "filters):\n" + "\n".join(lines) + "\n")
+    recent = [r for r in (plan.get("recent") or []) if r.get("text")][-4:]
+    if recent:
+        out += ("Recent conversation (to resolve references like 'those' or an answer "
+                "to an earlier question; the user question above is what to answer):\n"
+                + "\n".join(f"  {'User' if r.get('role') == 'user' else 'Assistant'}: {r['text'][:300]}"
+                             for r in recent) + "\n")
     prev = plan.get("previous") or {}
     if plan.get("builds_on_previous") and prev.get("query") \
             and str(prev.get("datasource_id")) == str(datasource_id):

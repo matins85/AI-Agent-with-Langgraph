@@ -55,6 +55,9 @@ def closest_values(word: str, values: List[str], n: int = 8) -> List[str]:
 def aliases_block(table_ids: List[int]) -> str:
     """Meanings users confirmed earlier (answers to clarification questions)
     for columns of these tables, as a prompt block."""
+    from django.conf import settings
+    if not getattr(settings, "AGENT_REMEMBER_MEANINGS", False):
+        return ""   # off: a conversation never uses what was said in another one
     from .models import ValueAlias
     rows = list(ValueAlias.objects.filter(column__table_id__in=table_ids)
                 .select_related("column__table")[:100])

@@ -12,6 +12,12 @@ class AgentStepSerializer(serializers.ModelSerializer):
 
 class MessageSerializer(serializers.ModelSerializer):
     steps = AgentStepSerializer(many=True, read_only=True)
+    approvals = serializers.SerializerMethodField()
+
+    def get_approvals(self, obj):
+        """Approval cards for this message, so they survive a reload."""
+        from agents.nodes.mutation import approval_event
+        return [approval_event(a) for a in obj.approval_requests.all().order_by("created_at")]
 
     class Meta:
         model = Message
@@ -19,7 +25,7 @@ class MessageSerializer(serializers.ModelSerializer):
                   "original_query", "reformulated_query",
                   "scores", "attachments", "sources", "models_used",
                   "rating", "correction",
-                  "steps", "created_at"]
+                  "steps", "approvals", "created_at"]
         read_only_fields = ["id", "created_at"]
 
 

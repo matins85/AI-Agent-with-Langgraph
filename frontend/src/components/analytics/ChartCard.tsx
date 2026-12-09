@@ -16,6 +16,7 @@ import {
   ScatterChart, Scatter, ZAxis, RadarChart, Radar, PolarGrid, PolarAngleAxis,
   PolarRadiusAxis, FunnelChart, Funnel, LabelList, Treemap,
 } from 'recharts'
+import { MapCard } from './MapCard'
 
 export interface ChartSpec {
   type: string
@@ -28,6 +29,12 @@ export interface ChartSpec {
   note?: string
   data: Record<string, any>[]
   truncated?: boolean
+  lat?: string
+  lon?: string
+  to_lat?: string | null
+  to_lon?: string | null
+  map_style?: string
+  features?: any
 }
 
 // Validated categorical palette (light surface): passes lightness, chroma,
@@ -164,6 +171,11 @@ function TreemapTile(props: any) {
 }
 
 export function ChartCard({ spec }: { spec: ChartSpec }) {
+  if (spec.type === 'map') return <MapCard spec={spec} />
+  return <PlotCard spec={spec} />
+}
+
+function PlotCard({ spec }: { spec: ChartSpec }) {
   const prepared = useMemo(() => prepare(spec), [spec])
   const { rows, keys, names } = prepared
   if (!rows.length || !keys.length) return null

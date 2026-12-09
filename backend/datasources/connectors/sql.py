@@ -217,7 +217,10 @@ class SQLConnector(BaseConnector):
         parameters: Optional[Dict[str, Any]] = None,
         limit: int = 1000,
     ) -> Dict[str, Any]:
-        with self.engine.connect() as conn:
+        # begin() commits when the block finishes (and rolls back on error).
+        # With connect() an approved INSERT/UPDATE/DELETE was silently
+        # rolled back when the connection closed, so changes never stuck.
+        with self.engine.begin() as conn:
             result = conn.execute(text(query), parameters or {})
             if result.returns_rows:
                 cols = list(result.keys())

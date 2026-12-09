@@ -76,6 +76,14 @@ class ApprovalRequestDetailView(generics.RetrieveUpdateAPIView):
     serializer_class = ApprovalRequestSerializer
     permission_classes = [permissions.IsAuthenticated]
 
+    def update(self, request, *args, **kwargs):
+        self._result_message = None
+        response = super().update(request, *args, **kwargs)
+        if self._result_message is not None:
+            from .serializers import MessageSerializer
+            response.data["result_message"] = MessageSerializer(self._result_message).data
+        return response
+
     def perform_update(self, serializer):
         before = self.get_object()
         old_status = before.status
@@ -120,7 +128,7 @@ class ApprovalRequestDetailView(generics.RetrieveUpdateAPIView):
                     f"The change was **not** applied. "
                     f"{mutation_result.get('error', 'Unknown error.')}"
                 )
-            Message.objects.create(
+            self._result_message = Message.objects.create(
                 conversation=approval.message.conversation,
                 role="assistant",
                 content=body,

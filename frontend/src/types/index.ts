@@ -123,6 +123,7 @@ export interface Message {
   reformulated_query?: string
   scores?: Record<string, number>
   attachments?: any[]
+  approvals?: any[]
   sources?: Source[]
   models_used?: ModelUsed[]
   rating?: number | null

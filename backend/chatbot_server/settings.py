@@ -441,7 +441,6 @@ RAG_CANDIDATES_PER_QUERY = int(os.environ.get("RAG_CANDIDATES_PER_QUERY", "40"))
 AGENT_LLM_TIMEOUT_S = float(os.environ.get("AGENT_LLM_TIMEOUT_S", "45"))
 AGENT_LLM_MAX_RETRIES = int(os.environ.get("AGENT_LLM_MAX_RETRIES", "1"))
 AGENT_REASONING_EFFORT = os.environ.get("AGENT_REASONING_EFFORT", "")
-CLARIFY_REPLY_MAX_WORDS = int(os.environ.get("CLARIFY_REPLY_MAX_WORDS", "8"))
 # Choosing the data source: closeness at which both top sources are tried,
 # and score bonuses for a source named in the question / used last.
 AGENT_SOURCE_MARGIN = float(os.environ.get("AGENT_SOURCE_MARGIN", "0.04"))
@@ -472,3 +471,10 @@ AGENT_SEMANTIC_CACHE_TTL_HOURS = float(os.environ.get("AGENT_SEMANTIC_CACHE_TTL_
 # Answer cache: OFF until answers are confirmed reliable. Every question is
 # answered fresh. Set to 1 to turn it on.
 AGENT_SEMANTIC_CACHE_ENABLED = os.environ.get("AGENT_SEMANTIC_CACHE_ENABLED", "0") == "1"
+# Conversation memory within one conversation (a new conversation starts fresh).
+AGENT_ANSWER_HISTORY_TURNS = int(os.environ.get("AGENT_ANSWER_HISTORY_TURNS", "6"))
+AGENT_ANSWER_HISTORY_CHARS = int(os.environ.get("AGENT_ANSWER_HISTORY_CHARS", "600"))
+AGENT_PLAN_HISTORY_TURNS = int(os.environ.get("AGENT_PLAN_HISTORY_TURNS", "4"))
+# Saving what users said a word means (answers to the agent's questions) so
+# OTHER conversations use it too. Off: each conversation starts fresh.
+AGENT_REMEMBER_MEANINGS = os.environ.get("AGENT_REMEMBER_MEANINGS", "0") == "1"

@@ -164,6 +164,7 @@ class AgentState(TypedDict, total=False):
     value_clarification: Dict[str, Any]
     question_plan: Dict[str, Any]
     resumed_clarification: Dict[str, Any]
+    pending_clarification: Dict[str, Any]
     clarification_reason: str
     clarification_candidates: List[Dict[str, Any]]
     clarification_target_type: str
@@ -195,7 +196,10 @@ def _route_preamble_from_router(state: AgentState) -> str:
     return {
         "read": "retrieve",
         "analytics": "retrieve",
-        "mutation": "retrieve",
+        # Change requests go straight to the planner: it looks up its own
+        # candidates and writes its own change query. Running the read
+        # pipeline first made it answer like a question.
+        "mutation": "mutation_planner",
         "chitchat": "END",
         "clarify": "END",
     }.get(intent, "retrieve")
@@ -234,7 +238,8 @@ def build_graph():
     g.add_conditional_edges(
         "fast_router",
         _route_preamble_from_router,
-        {"retrieve": "retrieve", "END": END},
+        {"retrieve": "retrieve",
+            "mutation_planner": "mutation_planner", "END": END},
     )
     g.add_conditional_edges(
         "retrieve",
@@ -543,6 +548,29 @@ def _humanize_token_stream(raw_chunks):
         yield emit
 
 
+def _conversation_block(state) -> str:
+    """The recent conversation, so the answer can follow references to
+    earlier turns and to questions the agent asked. Current conversation
+    only (a new conversation starts fresh); clipped to stay small."""
+    hist = list(state.get("history") or [])
+    raw = state.get("raw_message", "")
+    if hist and hist[-1].get("role") == "user" and hist[-1].get("content") in (raw, state.get("reformulated_message")):
+        hist = hist[:-1]
+    turns = int(getattr(settings, "AGENT_ANSWER_HISTORY_TURNS", 6))
+    clip = int(getattr(settings, "AGENT_ANSWER_HISTORY_CHARS", 600))
+    lines = []
+    for h in hist[-turns:]:
+        text = " ".join(str(h.get("content") or "").split())
+        if not text:
+            continue
+        lines.append(f"{'User' if h.get('role') == 'user' else 'Assistant'}: "
+                     + (text if len(text) <= clip else text[:clip] + "…"))
+    if not lines:
+        return ""
+    return ("Conversation so far (most recent last; use it to understand references "
+            "and follow-ups, but answer from the Context below):\n" + "\n".join(lines))
+
+
 def _rows_for_llm(result: Dict[str, Any]) -> str:
     """Query rows as a compact table (header once, one line per row) and
     capped, so the answer model gets the data without tens of thousands
@@ -674,12 +702,33 @@ def _render_context(state: AgentState) -> str:
                      " and a data table are shown with this answer. Refer to the chart; give the "
                      "key takeaway in a few sentences instead of listing every value. "
                      + (f"Mention this: {c['note']} " if c.get("note") else "") + "]")
+    if state.get("needs_approval"):
+        summ = (state.get("mutation_plan") or {}).get("summary") or {}
+        parts.append(
+            "[A CHANGE IS READY BUT HAS NOT BEEN MADE. It needs the user's approval "
+            "with the Approve / Reject buttons shown with this message.\n"
+            f"Change: {summ.get('action')} — {summ.get('target_type')}\n"
+            + (f"New/changed values: {json.dumps(summ.get('values'), default=str)}\n" if summ.get("values") else "")
+            + (f"Records affected (estimate): {summ.get('count')}\n" if summ.get("count") is not None else "")
+            + (f"Some of the affected records: {json.dumps(summ.get('preview'), default=str)[:1500]}\n" if summ.get("preview") else "")
+            + (f"How the request was read: {summ.get('assumptions')}\n" if summ.get("assumptions") else "")
+            + "Tell the user in plain words exactly what will change (no code, no table or column "
+            "names), make clear NOTHING has changed yet, and ask them to approve or reject it.]"
+        )
     _rc = state.get("resumed_clarification") or {}
     if _rc.get("values") or _rc.get("meaning"):
         meant = (", ".join(repr(v) for v in _rc["values"]) if _rc.get("values")
                  else _rc.get("meaning"))
-        parts.append(f'[The user just told us "{_rc.get("term")}" means: {meant}. '
-                     "Answer their original question using that.]")
+        if _rc.get("term"):
+            parts.append(f'[The user just told us "{_rc.get("term")}" means: {meant}. '
+                         "Answer their original question using that.]")
+        else:
+            parts.append(f"[The user just answered your earlier question: {meant}. "
+                         "Answer their original question using that.]")
+    if (state.get("question_plan") or {}).get("reply_to_question") == "follow_up":
+        parts.append("[The user replied to the question you asked them with a question of "
+                     "their own. Answer it plainly, then remind them what you still need "
+                     "from them to finish their earlier request.]")
 
     for e in state.get("executed_queries") or []:
         result = e.get("result", {})
@@ -794,6 +843,10 @@ def run_agent_stream(user, conversation_id: Optional[str], message: str,
     }
     if resumed and resumed.get("question"):
         state["resumed_clarification"] = resumed
+    elif resumed and resumed.get("undecided"):
+        # The agent asked something and the reply wasn't a clear pick:
+        # the understanding step decides whether it answers it.
+        state["pending_clarification"] = resumed
     # Sources the user picked in the chat box (None = all they may use).
     sel = sources if isinstance(sources, dict) else {}
     if isinstance(sel.get("datasources"), list):
@@ -942,7 +995,8 @@ def run_agent_stream(user, conversation_id: Optional[str], message: str,
             except Exception:
                 logger.warning("Could not store pending clarification", exc_info=True)
         elif intent == "clarify":
-            text = (
+            _q = ((state.get("question_plan") or {}).get("question_for_user") or "").strip()
+            text = _q or (
                 "I'm not sure I understood you. Could you rephrase or add detail? "
                 f"Here's what I thought you meant: \"{state.get('reformulated_message', '')}\""
             )
@@ -978,8 +1032,10 @@ def run_agent_stream(user, conversation_id: Optional[str], message: str,
                 # context_length_exceeded.
                 if _reasoning_model is not None:
                     context_blob = _budget_context(
-                        context_blob, _reasoning_model, SYSTEM_PROMPT, question)
-                prompt = f"{SYSTEM_PROMPT}\n\nContext:\n{context_blob}\n\nQ: {question}\n\nA:"
+                        context_blob, _reasoning_model, SYSTEM_PROMPT + _conversation_block(state), question)
+                _hist = _conversation_block(state)
+                prompt = (f"{SYSTEM_PROMPT}\n\n" + (f"{_hist}\n\n" if _hist else "")
+                          + f"Context:\n{context_blob}\n\nQ: {question}\n\nA:")
                 print(f"[graph] calling llm.stream — prompt_len={len(prompt)} chars", flush=True)
                 try:
                     # Stream tokens the moment they arrive — through the

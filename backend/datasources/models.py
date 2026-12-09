@@ -319,3 +319,28 @@ class ValueAlias(models.Model):
 
     def __str__(self):
         return f"{self.alias} -> {self.values}"
+
+
+class MapLayer(models.Model):
+    """Area boundaries (GeoJSON) used to shade regions on maps.
+
+    Loaded once by an admin (upload a GeoJSON file, or import open
+    boundaries with `manage.py import_boundaries`). When a result has a
+    column of region names, the agent finds the layer and the property
+    whose names actually match those values (compared, not guessed)."""
+    name = models.CharField(max_length=200)
+    source = models.CharField(max_length=300, blank=True,
+                              help_text="Where the boundaries came from (file name or URL).")
+    geojson = models.JSONField(help_text="A GeoJSON FeatureCollection.")
+    name_properties = models.JSONField(
+        default=list, blank=True,
+        help_text="Feature properties that hold text names (filled automatically).")
+    feature_count = models.IntegerField(default=0)
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "datasources_map_layer"
+
+    def __str__(self):
+        return f"{self.name} ({self.feature_count} areas)"

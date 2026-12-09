@@ -52,7 +52,7 @@ Respond with JSON only.
 
 Conversation so far (most recent last):
 {history}
-{previous}
+{previous}{waiting}
 User message: "{message}"
 
 Return:
@@ -65,20 +65,44 @@ Return:
   "breakdown": "<what the results should be grouped or compared by, in the user's words, or empty>",
   "builds_on_previous": true | false,
   "visual": {{"wanted": true | false, "kind": "<the kind of chart/graph the user asked for, in their words, or empty>"}},
+  "question_for_user": "<only when intent is clarify: one short, specific question that would resolve what is unclear>",
+  "reply_to_question": "answer" | "follow_up" | "new_request" | "none",
+  "picked": ["<when the message answers by choosing from options the assistant listed: each chosen option, copied exactly as listed>"],
   "confidence": <0.0-1.0>
 }}
 
 Intents:
 - read: asking for information, data, records, or an explanation
 - analytics: aggregates, counts, trends, comparisons, rankings, charts
-- mutation: changing stored data — adding, editing, or removing records
+- mutation: the user wants you to MAKE a change — add new records, edit
+  existing ones, or remove them, in their data or in the app's own items
+  (uploaded documents, connected data sources, conversations). An
+  instruction or request to make such a change counts however it is
+  phrased; asking ABOUT data (even about changes that happened) is read
 - chitchat: greeting, small talk, or a meta question about the agent itself
 - clarify: too vague or ambiguous to act on even with the conversation
 
 Rules:
 - Judge from meaning, not from specific trigger words.
+- "reply_to_question": if the assistant's last message asked the user
+  something (to clarify, to pick an option, to give a missing value),
+  decide from the MEANING of the new message what it is — never from its
+  length or position:
+    answer      = it gives what was asked (a choice, a value, an
+                  explanation of what they meant), even partly;
+    follow_up   = it responds to the question but asks something about
+                  it or the options (still about the same request);
+    new_request = it leaves that question and asks or instructs
+                  something else;
+    none        = the assistant didn't ask anything.
+  For answer: combine it with the user's earlier request into one
+  complete request in "reformulated" and keep that request's intent
+  (e.g. a change request stays a change request). For new_request:
+  handle the message on its own terms and do not mix the unanswered
+  question into it. For follow_up: work out what they now want, using
+  the earlier request as context.
 - "reformulated" must make sense on its own: replace references to earlier
-  turns ("those", "them", "that one", "the second", "same but ...") with
+  turns (pronouns, picks from a list shown earlier, "the same but…" style requests) with
   what they refer to, using the conversation and the previous answer. Fix
   obvious typos. Keep the user's own terms for things.
 - "subjects": list every separate thing involved, so each can be looked up
@@ -123,6 +147,8 @@ def fast_router(state: Dict[str, Any]) -> Dict[str, Any]:
             f"  {h['role']}: {_clip(h.get('content') or '', 500 if h['role'] == 'user' else 700)}"
             for h in history[-turns:]
         ) or "  (empty)"
+        recent = [{"role": h.get("role"), "text": _clip(h.get("content") or "", 400)}
+                  for h in history[-int(getattr(settings, "AGENT_PLAN_HISTORY_TURNS", 4)):]]
         prev = _previous_answer(s.get("conversation_id"), s.get("message_id"))
         previous_block = ""
         if prev:
@@ -131,6 +157,17 @@ def fast_router(state: Dict[str, Any]) -> Dict[str, Any]:
                 f"(source: {prev['source']}; tables: {', '.join(prev['tables']) or '-'}; "
                 f"rows found: {prev['rows']}).\n"
                 f"Lookup used: {_clip(prev['query'], 600)}\n"
+            )
+
+        waiting = s.get("pending_clarification") or {}
+        waiting_block = ""
+        if waiting.get("asked"):
+            earlier = (waiting.get("pending") or {}).get("question") or ""
+            waiting_block = (
+                "\nThe assistant is waiting for an answer to this question it asked:\n"
+                f"{_clip(waiting['asked'], 900)}\n"
+                + (f"(It asked this about the user's earlier request: \"{_clip(earlier, 400)}\")\n"
+                   if earlier else "")
             )
 
         try:
@@ -145,12 +182,14 @@ def fast_router(state: Dict[str, Any]) -> Dict[str, Any]:
                 "intent": "read",
                 "reformulated_message": msg,
                 "reformulation_confidence": 0.7,
+                "question_plan": {"recent": recent},
             }
 
         timeout_s = float(getattr(settings, "AGENT_ROUTING_TIMEOUT_S", 8))
         try:
             response = _invoke_with_timeout(
-                llm, PROMPT.format(history=transcript, previous=previous_block, message=msg),
+                llm, PROMPT.format(history=transcript, previous=previous_block,
+                              waiting=waiting_block, message=msg),
                 timeout_s)
             raw = response.content if hasattr(response, "content") else str(response)
             parsed = _parse_json(raw)
@@ -162,6 +201,7 @@ def fast_router(state: Dict[str, Any]) -> Dict[str, Any]:
                 "intent": "read",
                 "reformulated_message": msg,
                 "reformulation_confidence": 0.7,
+                "question_plan": {"recent": recent},
             }
         except Exception:
             logger.warning("Routing call failed - defaulting to read", exc_info=True)
@@ -189,23 +229,62 @@ def fast_router(state: Dict[str, Any]) -> Dict[str, Any]:
             },
             "builds_on_previous": bool(parsed.get("builds_on_previous")) and bool(prev),
             "previous": prev if (parsed.get("builds_on_previous") and prev) else None,
+            "recent": recent,
+            "question_for_user": str(parsed.get("question_for_user") or "").strip(),
         }
         from agents.trace import note
         note(f"understood: intent={intent}; subjects={plan['subjects']}; "
              f"breakdown={plan['breakdown']!r}; builds_on_previous={plan['builds_on_previous']}; "
              f"visual={plan['visual']}")
+        reply_kind = str(parsed.get("reply_to_question") or "none").strip().lower()
+        if reply_kind not in ("answer", "follow_up", "new_request", "none"):
+            reply_kind = "none"
+        plan["reply_to_question"] = reply_kind
+        extra = {}
+        if waiting and parsed:   # no decision (model failed) -> question stays open
+            extra = _settle_waiting(s, waiting, reply_kind, parsed.get("picked"), msg, plan)
+        reformulated = (parsed.get("reformulated") or msg).strip()
+        resumed = extra.get("resumed_clarification") or {}
+        if resumed.get("values"):
+            # Make the exact chosen values visible to the query writer.
+            from agents.clarification import question_with_answer
+            reformulated = question_with_answer({**resumed, "question": reformulated})
         try:
             conf = float(parsed.get("confidence", 0.85))
         except (TypeError, ValueError):
             conf = 0.85
         return {
             "intent": intent,
-            "reformulated_message": (parsed.get("reformulated") or msg).strip(),
+            "reformulated_message": reformulated,
             "reformulation_confidence": conf,
             "question_plan": plan,
+            **extra,
         }
 
     return run_node("fast_router", "Understanding question", _work, state)
+
+
+def _settle_waiting(s, waiting, reply_kind, picked, msg, plan) -> Dict[str, Any]:
+    """Close the question the agent was waiting on, as the model decided."""
+    from agents.trace import note
+    picked = [str(x) for x in picked] if isinstance(picked, list) else []
+    try:
+        from django.contrib.auth import get_user_model
+        from agents.clarification import finalize_pending
+        user = get_user_model().objects.filter(pk=s.get("user_id")).first()
+        resumed = finalize_pending(waiting, reply_kind, picked, msg, user,
+                                   carry_to_message_id=s.get("message_id"))
+    except Exception:
+        logger.warning("Could not settle the waiting question", exc_info=True)
+        return {}
+    note(f"reply to the agent's question: {reply_kind}"
+         + (f"; picked={picked}" if picked else ""))
+    if not resumed:
+        return {}
+    out = {"resumed_clarification": resumed}
+    if resumed.get("datasource_ids"):
+        out["datasource_ids"] = resumed["datasource_ids"]
+    return out
 
 
 def route_from_fast_router(state: Dict[str, Any]) -> str:

@@ -467,3 +467,25 @@ code, pre, .mono { font-family: var(--font-mono); font-size: 13px; }
 /* Chart cards */
 .chart-title { font-size: 14px; font-weight: 600; color: var(--text-primary); margin: 0 0 8px; }
 .chart-note { font-size: 12px; color: var(--text-secondary); margin: 8px 0 0; }
+
+/* Map charts */
+.map-frame { border-radius: var(--radius); overflow: hidden; border: 1px solid var(--border-hair); }
+.map-legend { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-top: 10px; font-size: 12px; color: var(--text-secondary); }
+.map-legend-item { display: inline-flex; align-items: center; gap: 6px; }
+.map-legend-swatch { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+.map-legend-title { font-weight: 600; color: var(--text-primary); margin-right: 4px; }
+.map-legend-swatch.square { border-radius: 2px; }
+.heat-scale { display: inline-flex; align-items: center; gap: 6px; }
+.heat-bar { display: inline-block; width: 120px; height: 8px; border-radius: 4px; }
+.leaflet-marker-icon.map-cluster {
+  display: flex; align-items: center; justify-content: center;
+  border-radius: 50%; background: rgba(60, 60, 58, 0.82); color: #ffffff;
+  border: 2px solid #ffffff; font-size: 11px; font-weight: 600;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.12);
+}
+
+/* Approval card: records that will be affected */
+.approval-preview { border-collapse: collapse; width: 100%; font-size: 12px; }
+.approval-preview th, .approval-preview td { padding: 6px 10px; text-align: left; border-bottom: 1px solid var(--border-hair); white-space: nowrap; }
+.approval-preview th { color: var(--text-secondary); font-weight: 600; background: var(--bg-sunken); }
+.approval-preview tr:last-child td { border-bottom: none; }

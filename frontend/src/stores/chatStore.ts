@@ -46,6 +46,7 @@ interface ChatState {
   setAbortController: (controller: AbortController) => void
 
   toggleThinkingPanel: () => void
+  setApprovalStatus: (approvalId: string, status: string) => void
 }
 
 // Token-batching buffer. Tokens arrive 50–200 times per second from the
@@ -78,6 +79,11 @@ export const useChatStore = create<ChatState>((set, get) => ({
   showThinkingPanel: true,
   selectedSources: { datasources: null, documents: null },
   setSelectedSources: (sel) => set({ selectedSources: sel }),
+  setApprovalStatus: (approvalId, status) => set({
+    messages: get().messages.map((m) => m.approvals?.some((a: any) => a.approval_id === approvalId)
+      ? { ...m, approvals: m.approvals!.map((a: any) => a.approval_id === approvalId ? { ...a, status } : a) }
+      : m),
+  }),
 
   setActiveConversation: (id) => set({ activeConversationId: id, messages: [] }),
   setMessages: (messages) => set({ messages }),
@@ -251,6 +257,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       sources: sm.sources,
       models_used: sm.modelsUsed,
       scores: sm.scores,
+      approvals: sm.pendingApprovals,
       created_at: new Date().toISOString(),
     }
     set({

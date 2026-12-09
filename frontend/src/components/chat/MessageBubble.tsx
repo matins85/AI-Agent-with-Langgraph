@@ -44,7 +44,7 @@ function MessageBubbleImpl({
   const attachments = streaming ? streamingAttachments : message.attachments
   const sources = streaming ? (streamingSources ?? []) : (message.sources ?? [])
   const modelsUsed = streaming ? (streamingModelsUsed ?? []) : (message.models_used ?? [])
-  const approvals = streaming ? (streamingApprovals ?? []) : []
+  const approvals = streaming ? (streamingApprovals ?? []) : ((message.approvals ?? []) as ApprovalEvent[])
 
   if (isUser) {
     return (
@@ -222,6 +222,8 @@ export const MessageBubble = memo(MessageBubbleImpl, (prev, next) => {
   if ((prev.streamingSources?.length ?? 0) !== (next.streamingSources?.length ?? 0)) return false
   if ((prev.streamingModelsUsed?.length ?? 0) !== (next.streamingModelsUsed?.length ?? 0)) return false
   if ((prev.streamingApprovals?.length ?? 0) !== (next.streamingApprovals?.length ?? 0)) return false
+  const apKey = (m: any) => (m.approvals ?? []).map((a: any) => a.status).join('|')
+  if (apKey(prev.message) !== apKey(next.message)) return false
   // Catch step-status transitions (running → complete) without a length change.
   const prevStepKey = prev.streamingSteps?.map(s => s.status).join('|') ?? ''
   const nextStepKey = next.streamingSteps?.map(s => s.status).join('|') ?? ''
