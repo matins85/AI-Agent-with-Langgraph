@@ -57,7 +57,7 @@ def get_llm_instance(model: LLMModel):
         return ChatOllama(
             base_url=model.base_url or settings.OLLAMA_BASE_URL,
             model=model.model_id,
-            temperature=model.temperature,
+            temperature=_temperature_for(model),
             num_predict=cap if cap is not None else -1,
             # Keep the model warm in Ollama's VRAM for 60 minutes between
             # requests. First call still pays the model-load cost; this
@@ -75,7 +75,7 @@ def get_llm_instance(model: LLMModel):
         from langchain_openai import ChatOpenAI
         kwargs = dict(
             model=model.model_id,
-            temperature=model.temperature,
+            temperature=_temperature_for(model),
             api_key=model.api_key or settings.OPENAI_API_KEY,
             base_url=model.base_url or None,
         )
@@ -99,7 +99,7 @@ def get_llm_instance(model: LLMModel):
         # it's done; max_tokens is just the upper bound.
         return ChatAnthropic(
             model=model.model_id,
-            temperature=model.temperature,
+            temperature=_temperature_for(model),
             max_tokens=cap if cap is not None else (model.context_window or 8192),
             api_key=model.api_key or settings.ANTHROPIC_API_KEY,
         )
@@ -107,7 +107,7 @@ def get_llm_instance(model: LLMModel):
         from langchain_google_genai import ChatGoogleGenerativeAI
         kwargs = dict(
             model=model.model_id,
-            temperature=model.temperature,
+            temperature=_temperature_for(model),
             google_api_key=model.api_key or settings.GOOGLE_API_KEY,
         )
         if cap is not None:
@@ -128,9 +128,19 @@ def get_llm_for_role(role: str, exclude_ids: Optional[list] = None):
         .exclude(id__in=exclude_ids)
         .order_by("priority")
     )
+    from agents.trace import note
+    skipped = []
     for candidate in candidates:
         if candidate.last_health_status in {"healthy", "unknown"}:
+            if skipped:
+                # A different model than usual: answers can change because of this.
+                note(f"model {role}: using {candidate.name} because "
+                     + ", ".join(f"{n} is {st}" for n, st in skipped))
+            else:
+                note(f"model {role}: {candidate.name}")
             return candidate, get_llm_instance(candidate)
+        skipped.append((candidate.name, candidate.last_health_status))
+    note(f"model {role}: NONE healthy ({', '.join(f'{n}={st}' for n, st in skipped)})")
     raise RuntimeError(f"No healthy LLM available for role '{role}'")
 
 
@@ -230,3 +240,20 @@ def _reasoning_effort_for(role: str) -> str:
             if r == str(role) and e:
                 return e
     return ""
+
+
+def _temperature_for(model) -> float:
+    """Roles that must give the SAME output for the same input (query
+    writing, routing, checking) run at a fixed temperature (default 0),
+    whatever the model row says. Others use the admin's setting.
+    AGENT_TEMPERATURE_BY_ROLE="sql:0,routing:0,validation:0" """
+    raw = str(getattr(settings, "AGENT_TEMPERATURE_BY_ROLE", "sql:0,routing:0,validation:0") or "")
+    for part in raw.split(","):
+        if ":" in part:
+            r, t = (x.strip() for x in part.split(":", 1))
+            if r == str(model.role):
+                try:
+                    return float(t)
+                except ValueError:
+                    pass
+    return model.temperature

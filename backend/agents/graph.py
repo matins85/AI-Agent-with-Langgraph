@@ -131,6 +131,7 @@ action the user asked about — all in plain language.
 # State schema
 # ==============================================================================
 from common.jsonsafe import to_json_safe
+from agents.trace import note as _trace_note
 
 class AgentState(TypedDict, total=False):
     user_id: int
@@ -202,7 +203,7 @@ def _route_preamble_from_router(state: AgentState) -> str:
 
 def _route_preamble_after_retrieve(state: AgentState) -> str:
     intent = state.get("intent", "read")
-    if intent == "analytics":
+    if intent == "analytics" or ((state.get("question_plan") or {}).get("visual") or {}).get("wanted"):
         return "analytics_execute"
     if intent == "mutation":
         return "mutation_planner"
@@ -665,6 +666,14 @@ def _render_context(state: AgentState) -> str:
         parts.append("[How the question was interpreted: " + " ".join(_assumed[:2]) +
                      " — state this briefly and plainly at the start of the answer (one "
                      "sentence, no table or column names) so the user can correct it.]")
+    _charts = [a for a in (state.get("attachments") or []) if a.get("kind") == "chart"]
+    if _charts:
+        c = _charts[0]
+        parts.append("[A " + c["type"].replace("_", " ") + " chart" +
+                     (f" titled '{c['title']}'" if c.get("title") else "") +
+                     " and a data table are shown with this answer. Refer to the chart; give the "
+                     "key takeaway in a few sentences instead of listing every value. "
+                     + (f"Mention this: {c['note']} " if c.get("note") else "") + "]")
     _rc = state.get("resumed_clarification") or {}
     if _rc.get("values") or _rc.get("meaning"):
         meant = (", ".join(repr(v) for v in _rc["values"]) if _rc.get("values")
@@ -794,6 +803,8 @@ def run_agent_stream(user, conversation_id: Optional[str], message: str,
     if resumed and resumed.get("datasource_ids"):
         state["datasource_ids"] = resumed["datasource_ids"]
 
+    from agents import trace as _trace
+    _trace.start()
     graph = get_graph()
     last_event_count = 0
 
@@ -811,8 +822,15 @@ def run_agent_stream(user, conversation_id: Optional[str], message: str,
     # --------------------------------------------------------------
     try:
         from agents.rag.advanced import cache_lookup
-        hit = None if (state.get("resumed_clarification") or "datasource_ids" in state
-                       or "document_ids" in state) else cache_lookup(message, user_id=user.id)
+        # A message in an ongoing conversation can depend on earlier turns
+        # ("and last week?"), so only a conversation's first question is
+        # answered from (or saved to) the cache.
+        _first_turn = not Message.objects.filter(conversation=conv) \
+            .exclude(pk__in=[user_msg.pk, assistant_msg.pk]).exists()
+        state["_first_turn"] = _first_turn
+        hit = None if (not _first_turn or state.get("resumed_clarification")
+                       or "datasource_ids" in state or "document_ids" in state) \
+            else cache_lookup(message, user_id=user.id)
     except Exception:
         hit = None
     if hit:
@@ -898,6 +916,11 @@ def run_agent_stream(user, conversation_id: Optional[str], message: str,
             "timestamp": time.time(),
         }
 
+        # Charts / tables go to the screen before the words start.
+        if state.get("attachments"):
+            yield {"type": "attachments", "items": to_json_safe(state["attachments"]),
+                   "timestamp": time.time()}
+
         started = timezone.now()
         yield _step("response_generator", "running", "Writing answer")
 
@@ -977,6 +1000,19 @@ def run_agent_stream(user, conversation_id: Optional[str], message: str,
                     # Retrying a slow/timed-out model doubles the wait, and if
                     # part of the answer already arrived we keep it.
                     _timed_out = "timeout" in type(e).__name__.lower()
+                    from agents import llm_call as _lc
+                    if not full.strip() and _lc.is_rate_limited(e):
+                        # Per-minute budget used up: wait and stream again.
+                        _wait = _lc.retry_wait_seconds(e)
+                        _trace_note(f"answer: provider rate limit, waited {_wait:.1f}s and retried")
+                        time.sleep(_wait)
+                        try:
+                            for tok in _humanize_token_stream(llm.stream(prompt)):
+                                if tok:
+                                    full += tok
+                                    yield _token(tok)
+                        except Exception as e_retry:
+                            e = e_retry
                     if full.strip():
                         pass  # keep the part of the answer that already arrived
                     elif _timed_out:
@@ -994,6 +1030,15 @@ def run_agent_stream(user, conversation_id: Optional[str], message: str,
                             yield _token(err)
 
         state["response"] = full
+        try:
+            _notes = _trace.collect()
+            print("[trace] " + " | ".join(_notes), flush=True)
+            state.setdefault("scores", {})
+            state["scores"] = {**(state.get("scores") or {}), "trace": _notes}
+            assistant_msg.scores = to_json_safe(state["scores"])
+            assistant_msg.save(update_fields=["scores"])
+        except Exception:
+            logger.debug("trace save failed", exc_info=True)
         print(f"[timing]   answer complete      {int((time.monotonic()-_answer_t0)*1000):>6d} ms", flush=True)
         duration_ms = int((timezone.now() - started).total_seconds() * 1000)
         yield _step("response_generator", "complete", "Writing answer")
@@ -1091,9 +1136,10 @@ def run_agent_stream(user, conversation_id: Optional[str], message: str,
                                and (_rows or _docs)
                                and len(state.get("response") or "") > 20)
             if ((tier == "pass" or _ok_unvalidated) and state.get("response")
-                    and not state.get("value_clarification")):
+                    and not state.get("value_clarification") and state.get("_first_turn")):
                 from agents.rag.advanced import cache_save
                 cache_save(
+                    user_id=user.id,
                     question=message,
                     answer=state["response"],
                     sources=state.get("sources") or [],

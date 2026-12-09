@@ -289,21 +289,27 @@ def generate_sql(
 
     budget = _sql_prompt_budget(model)
     prompt, used_tables = _fit(budget)
+    if len(used_tables) < len(tables):
+        from agents.trace import note as _note
+        _note(f"query prompt fitted to budget: {len(used_tables)}/{len(tables)} tables kept")
     if len(used_tables) < len(tables) or _tokens(prompt) > 0.9 * budget:
         print(f"[sql] prompt fitted to ~{_tokens(prompt)} tokens "
               f"(budget {budget}, tables {len(used_tables)}/{len(tables)})", flush=True)
     tables = used_tables
 
+    from agents import llm_call
+    from agents.trace import note
     try:
-        response = llm.invoke(prompt)
+        response = llm_call.invoke(llm, prompt, "query writing")
         raw = response.content if hasattr(response, "content") else str(response)
     except Exception as exc:
-        if _is_too_large(exc):
+        if llm_call.is_too_large(exc):
             prompt, tables = _fit(max(budget // 2, 1000))
+            note(f"query writing: request too large, prompt shrunk to {len(tables)} tables")
             print(f"[sql] provider said prompt too large; retrying with ~{_tokens(prompt)} tokens",
                   flush=True)
             try:
-                response = llm.invoke(prompt)
+                response = llm_call.invoke(llm, prompt, "query writing")
                 raw = response.content if hasattr(response, "content") else str(response)
             except Exception as exc2:
                 logger.exception("SQL generation failed after shrinking prompt")
@@ -355,6 +361,11 @@ def generate_sql(
             ),
             "sql": sql,
         }
+
+    from agents.trace import note as _tn
+    _tn(f"query for {datasource.name}: {' '.join(sql.split())[:220]}")
+    if assumptions:
+        _tn(f"assumptions: {assumptions[:200]}")
 
     # Classify the operation
     operation = _classify_operation(sql)
@@ -520,8 +531,10 @@ def _sql_prompt_budget(model) -> int:
 
 
 def _is_too_large(exc: Exception) -> bool:
-    code = getattr(exc, "status_code", None) or getattr(getattr(exc, "response", None), "status_code", None)
-    return code in (413, 429) or "413" in str(exc)[:40]
+    """Request too big for the provider (413) — or still rate limited after
+    waiting (429): either way this attempt failed for size/budget reasons."""
+    from agents import llm_call
+    return llm_call.is_too_large(exc) or llm_call.is_rate_limited(exc)
 
 
 def _friendly_llm_error(exc: Exception) -> str:
@@ -565,6 +578,13 @@ def _understanding_block(plan: Dict[str, Any], datasource_id: str) -> str:
         lines.append("  conditions: " + "; ".join(plan["filters"]))
     if plan.get("measure"):
         lines.append("  return: " + plan["measure"])
+    vis = plan.get("visual") or {}
+    if vis.get("wanted"):
+        lines.append("  the user wants to SEE this as a chart" +
+                     (f" ({vis.get('kind')})" if vis.get("kind") else "") +
+                     ": return aggregated data shaped for plotting — one label/category or "
+                     "time column plus numeric value column(s) (or label, group, value for "
+                     "several series) — not raw records; keep it to a readable number of points")
     if plan.get("breakdown"):
         lines.append("  compare/group by: " + plan["breakdown"] +
                      "  <- group by the column that holds THIS grouping, not by individual records")
@@ -688,6 +708,12 @@ def _find_similar_learned_queries(question: str, datasource_id,
 
     Uses the existing agents.LearnedQuery model (the single source of
     truth for learned queries across the app)."""
+    # Past queries are only reused when explicitly enabled: they were saved
+    # whenever a query returned rows — right or wrong — and a wrong one
+    # keeps steering similar questions even after caches are cleared.
+    if not getattr(settings, "AGENT_USE_LEARNED_QUERIES", False):
+        return []
+    min_sim = float(getattr(settings, "AGENT_LEARNED_MIN_SIMILARITY", 0.85))
     try:
         from agents.models import LearnedQuery
         from agents.llm_factory import get_embedding_model
@@ -706,10 +732,14 @@ def _find_similar_learned_queries(question: str, datasource_id,
         results = []
         for lq in hits:
             sim = 1.0 - float(lq.distance)
-            if sim < 0.6:
+            if sim < min_sim:
                 continue
             results.append({"question": lq.question, "sql": lq.query_text,
                             "similarity": round(sim, 2)})
+        if results:
+            from agents.trace import note
+            note(f"query writing: reused {len(results)} past example(s) "
+                 f"(similarity {', '.join(str(r['similarity']) for r in results)})")
         return results
     except Exception as exc:
         logger.debug("learned-query lookup failed: %s", exc)
@@ -722,6 +752,8 @@ def save_learned_query(question: str, sql: str, datasource_id,
     """Save a successful (question, sql) pair with its embedding so the
     next semantically similar question gets it as a few-shot example.
     Uses agents.LearnedQuery (query_text / times_reused schema)."""
+    if not getattr(settings, "AGENT_USE_LEARNED_QUERIES", False):
+        return   # off while testing: nothing from answers is stored for reuse
     try:
         from agents.models import LearnedQuery
         from agents.llm_factory import get_embedding_model

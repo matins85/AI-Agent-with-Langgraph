@@ -41,8 +41,10 @@ _ROUTER_POOL = _futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="ro
 
 
 def _invoke_with_timeout(llm, prompt, timeout_s):
-    """Run llm.invoke(prompt); give up after timeout_s seconds."""
-    return _ROUTER_POOL.submit(llm.invoke, prompt).result(timeout=timeout_s)
+    """Run the call (waiting through short rate limits); give up after timeout_s."""
+    from agents import llm_call
+    from agents.trace import submit
+    return submit(_ROUTER_POOL, llm_call.invoke, llm, prompt, "understanding").result(timeout=timeout_s)
 
 
 PROMPT = """You read messages for a data agent and work out what the user wants.
@@ -62,6 +64,7 @@ Return:
   "measure": "<what to return or calculate, in plain words>",
   "breakdown": "<what the results should be grouped or compared by, in the user's words, or empty>",
   "builds_on_previous": true | false,
+  "visual": {{"wanted": true | false, "kind": "<the kind of chart/graph the user asked for, in their words, or empty>"}},
   "confidence": <0.0-1.0>
 }}
 
@@ -84,6 +87,10 @@ Rules:
 - "breakdown": when the user compares or ranks GROUPS or KINDS of something,
   name the grouping exactly as they did (not the individual records inside
   those groups). Empty when nothing is being compared.
+- "visual": wanted=true when the user asks to SEE the result as a chart,
+  graph, plot or visual of any kind (in any wording or language); put the
+  kind they named in "kind" exactly as they said it (empty if they didn't
+  name one).
 - "builds_on_previous": true when the message narrows, extends or reuses
   the previous answer's results.
 - For chitchat: confidence = 1.0, reformulated = the original, empty lists.
@@ -149,6 +156,8 @@ def fast_router(state: Dict[str, Any]) -> Dict[str, Any]:
             parsed = _parse_json(raw)
         except _futures.TimeoutError:
             logger.warning("Routing timed out after %ss - defaulting to read", timeout_s)
+            from agents.trace import note
+            note(f"understanding: TIMED OUT after {timeout_s}s - question used as typed, no breakdown")
             return {
                 "intent": "read",
                 "reformulated_message": msg,
@@ -156,6 +165,8 @@ def fast_router(state: Dict[str, Any]) -> Dict[str, Any]:
             }
         except Exception:
             logger.warning("Routing call failed - defaulting to read", exc_info=True)
+            from agents.trace import note
+            note("understanding: FAILED - question used as typed, no breakdown")
             parsed = {}
 
         intent = parsed.get("intent", "read")
@@ -170,9 +181,19 @@ def fast_router(state: Dict[str, Any]) -> Dict[str, Any]:
             "filters": _list(parsed.get("filters")),
             "measure": str(parsed.get("measure") or "").strip(),
             "breakdown": str(parsed.get("breakdown") or "").strip(),
+            "visual": {
+                "wanted": bool((parsed.get("visual") or {}).get("wanted"))
+                if isinstance(parsed.get("visual"), dict) else False,
+                "kind": str((parsed.get("visual") or {}).get("kind") or "").strip()
+                if isinstance(parsed.get("visual"), dict) else "",
+            },
             "builds_on_previous": bool(parsed.get("builds_on_previous")) and bool(prev),
             "previous": prev if (parsed.get("builds_on_previous") and prev) else None,
         }
+        from agents.trace import note
+        note(f"understood: intent={intent}; subjects={plan['subjects']}; "
+             f"breakdown={plan['breakdown']!r}; builds_on_previous={plan['builds_on_previous']}; "
+             f"visual={plan['visual']}")
         try:
             conf = float(parsed.get("confidence", 0.85))
         except (TypeError, ValueError):

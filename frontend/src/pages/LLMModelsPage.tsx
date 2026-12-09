@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query'
-import { Tag, Empty, Spin, Button } from 'antd'
+import { Tag, Empty, Spin } from 'antd'
 import { ThunderboltOutlined } from '@ant-design/icons'
 import { api } from '@/lib/api'
 import type { LLMModel } from '@/types'

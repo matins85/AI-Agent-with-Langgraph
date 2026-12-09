@@ -52,6 +52,9 @@ def _run_sql_with_recovery(
     import time as _t
     _t0 = _t.monotonic()
     result = execute_sql(item["datasource_id"], item["sql"], limit=10000)
+    from agents.trace import note as _tn
+    _tn(f"ran on {item.get('datasource_name')}: "
+        + (f"{result.get('rowcount')} rows" if result.get("success") else f"ERROR {str(result.get('error'))[:120]}"))
     print(f"[timing]   run query            {int((_t.monotonic()-_t0)*1000):>6d} ms "
           f"({result.get('rowcount')} rows)", flush=True)
 

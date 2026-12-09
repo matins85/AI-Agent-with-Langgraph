@@ -251,6 +251,7 @@ def hybrid_retrieve(
     retrieve node keeps whichever actually has the data.
     """
     from .source_choice import rank_sources, sources_to_try
+    from agents.trace import submit as _tsubmit, note as _note
     import time as _tt
 
     use_docs = document_ids is None or len(document_ids) > 0
@@ -279,6 +280,9 @@ def hybrid_retrieve(
         candidates = candidates[:1]   # small provider limits: never two queries at once
     print(f"[timing]   match tables         {int((_tt.monotonic()-_tm)*1000):>6d} ms", flush=True)
     if ranked:
+        _note("sources: " + "; ".join(f"{r['name']}={r['score']}" for r in ranked[:3])
+              + " -> tried " + ", ".join(c["name"] for c in candidates))
+    if ranked:
         print("[hybrid] sources: " + "; ".join(
             f"{r['name']}={r['score']}{(' (' + ', '.join(r['reasons']) + ')') if r['reasons'] else ''}"
             for r in ranked[:4]), flush=True)
@@ -287,8 +291,8 @@ def hybrid_retrieve(
     contexts: List[Dict[str, Any]] = []
 
     with ThreadPoolExecutor(max_workers=3) as pool:
-        doc_job = pool.submit(_retrieve_docs, question, user_id, document_ids) if has_docs else None
-        sql_jobs = [(c, pool.submit(_plan_sql, question, [c["datasource_id"]], c["tables"][:6],
+        doc_job = _tsubmit(pool, _retrieve_docs, question, user_id, document_ids) if has_docs else None
+        sql_jobs = [(c, _tsubmit(pool, _plan_sql, question, [c["datasource_id"]], c["tables"][:6],
                                     question_plan, concept_map))
                     for c in candidates]
         _t0 = _tt.monotonic()

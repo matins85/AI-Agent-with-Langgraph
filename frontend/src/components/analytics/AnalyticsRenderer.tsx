@@ -11,8 +11,9 @@ import {
   XAxis, YAxis, Tooltip, Legend, CartesianGrid,
   ResponsiveContainer,
 } from 'recharts'
+import { ChartCard, type ChartSpec } from './ChartCard'
 
-interface Attachment {
+interface Attachment extends Partial<ChartSpec> {
   kind: string
   columns?: string[]
   rows?: any[]
@@ -32,12 +33,15 @@ export function AnalyticsRenderer({ attachments }: Props) {
   if (!attachments?.length) return null
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-      {attachments.map((att, i) => <AttachmentCard key={i} attachment={att} />)}
+      {[...attachments]
+        .sort((a, b) => Number(a.kind === 'table') - Number(b.kind === 'table'))
+        .map((att, i) => <AttachmentCard key={i} attachment={att} />)}
     </div>
   )
 }
 
 function AttachmentCard({ attachment }: { attachment: Attachment }) {
+  if (attachment.kind === 'chart') return <ChartCard spec={attachment as ChartSpec} />
   if (attachment.kind === 'table') return <TableCard attachment={attachment} />
   if (attachment.kind === 'bar_chart') return <BarCard attachment={attachment} />
   if (attachment.kind === 'line_chart') return <LineCard attachment={attachment} />

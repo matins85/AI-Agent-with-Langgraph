@@ -458,3 +458,17 @@ AGENT_SOURCE_COMPARE = os.environ.get("AGENT_SOURCE_COMPARE", "1") == "1"
 # (generous, because "thinking" models reason before writing the JSON).
 AGENT_HISTORY_TURNS = int(os.environ.get("AGENT_HISTORY_TURNS", "6"))
 AGENT_ROUTING_MAX_TOKENS = int(os.environ.get("AGENT_ROUTING_MAX_TOKENS", "700"))
+# Consistency: fixed temperature for roles that must give the same output for
+# the same input; rate-limit waits; past-query reuse (off: unverified examples).
+AGENT_TEMPERATURE_BY_ROLE = os.environ.get("AGENT_TEMPERATURE_BY_ROLE", "sql:0,routing:0,validation:0")
+AGENT_RATE_LIMIT_RETRIES = int(os.environ.get("AGENT_RATE_LIMIT_RETRIES", "2"))
+AGENT_RATE_LIMIT_MAX_WAIT_S = float(os.environ.get("AGENT_RATE_LIMIT_MAX_WAIT_S", "15"))
+AGENT_USE_LEARNED_QUERIES = os.environ.get("AGENT_USE_LEARNED_QUERIES", "0") == "1"
+AGENT_LEARNED_MIN_SIMILARITY = float(os.environ.get("AGENT_LEARNED_MIN_SIMILARITY", "0.85"))
+# Answer cache: exact question per user (similar-but-different questions such
+# as another month or name must not share answers), expiring as data changes.
+AGENT_SEMANTIC_CACHE_MODE = os.environ.get("AGENT_SEMANTIC_CACHE_MODE", "exact")
+AGENT_SEMANTIC_CACHE_TTL_HOURS = float(os.environ.get("AGENT_SEMANTIC_CACHE_TTL_HOURS", "6"))
+# Answer cache: OFF until answers are confirmed reliable. Every question is
+# answered fresh. Set to 1 to turn it on.
+AGENT_SEMANTIC_CACHE_ENABLED = os.environ.get("AGENT_SEMANTIC_CACHE_ENABLED", "0") == "1"

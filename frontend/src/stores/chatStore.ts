@@ -194,6 +194,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
         sm.modelsUsed = ((event as any).items ?? []) as ModelUsed[]
         break
 
+      case 'attachments': {
+        // Charts and tables for this answer arrive before the text streams.
+        const items = ((event as any).items ?? []) as any[]
+        const kept = sm.attachments.filter((x: any) => x?.type === 'clarification')
+        sm.attachments = [...items, ...kept]
+        break
+      }
+
       case 'clarification': {
         // The agent needs the user to say what a word means. Options are
         // real values from the data; the bubble renders them as buttons.

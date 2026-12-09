@@ -210,7 +210,7 @@ def find_tables_and_concepts(
             # kinds of records together doesn't lose the less obvious ones.
             queries = [query] + [x for x in (subjects or []) if x and x != query][:6]
             emb = get_embedding_model()
-            vecs = emb.embed_documents(queries) if len(queries) > 1 else [emb.embed_query(query)]
+            vecs = _embed_with_retry(emb, queries)
             best: Dict[int, Any] = {}
             guaranteed: List[int] = []
             for qi, qvec in enumerate(vecs):
@@ -225,16 +225,24 @@ def find_tables_and_concepts(
                         best[t.id] = t
                     if qi > 0 and rank < 2 and t.id not in guaranteed:
                         guaranteed.append(t.id)
-            concept_map = _match_ideas_to_columns(
-                emb, list(dict.fromkeys([x for x in (subjects or []) + (ideas or []) if x]))[:10]
-                or [query], qs, best, guaranteed)
+            # Concept search is extra: if it fails, keep the table matches.
+            try:
+                concept_map = _match_ideas_to_columns(
+                    emb, list(dict.fromkeys([x for x in (subjects or []) + (ideas or []) if x]))[:10]
+                    or [query], qs, best, guaranteed)
+            except Exception:
+                _log.warning("Concept search failed; continuing with table matches", exc_info=True)
+                from agents.trace import note
+                note("concept search FAILED - continued without it")
             scored = [(t._score, t) for t in best.values()]
             # Make sure each subject's top tables survive the cut below.
             for t_id in guaranteed:
                 if t_id in best:
                     best[t_id]._guaranteed = True
-        except Exception:
+        except Exception as exc:
             _log.warning("Semantic table search failed; using word matching", exc_info=True)
+            from agents.trace import note
+            note(f"table search: meaning search FAILED ({type(exc).__name__}) - fell back to word matching")
             embedded = qs.none()
 
     missing = qs.filter(embedding__isnull=True) if scored else qs
@@ -268,7 +276,16 @@ def find_tables_and_concepts(
         if t not in keep:
             keep.append(t)
     keep.sort(key=lambda t: -(t._score or 0))
-    keep += _bridge_tables(keep, qs)
+    bridges = _bridge_tables(keep, qs)
+    keep += bridges
+    try:
+        from agents.trace import note
+        note("tables: " + ", ".join(f"{t.table_name}({getattr(t, '_score', '?')})" for t in keep[:8])
+             + (f" +bridges {[b.table_name for b in bridges]}" if bridges else ""))
+        if not embedded.exists() and scored:
+            note("tables found by WORD MATCHING only (no meaning fingerprints used)")
+    except Exception:
+        pass
     return _serialise(keep), concept_map
 
 
@@ -287,7 +304,7 @@ def _match_ideas_to_columns(emb, ideas: List[str], tables_qs, best: Dict[int, An
         .select_related("table")
     if not ideas or not cols_qs.exists():
         return []
-    vecs = emb.embed_documents(ideas) if len(ideas) > 1 else [emb.embed_query(ideas[0])]
+    vecs = _embed_with_retry(emb, ideas)
     concept_map = []
     for idea, v in zip(ideas, vecs):
         hits = list(cols_qs.annotate(distance=CosineDistance("embedding", v))
@@ -315,6 +332,20 @@ def _match_ideas_to_columns(emb, ideas: List[str], tables_qs, best: Dict[int, An
         if matches:
             concept_map.append({"idea": idea, "matches": matches})
     return concept_map
+
+
+def _embed_with_retry(emb, texts: List[str]):
+    """Embed texts; one retry after a short pause, because a busy local
+    embedding model (e.g. during enrichment) fails transiently and the
+    fallback (word matching) gives very different tables."""
+    import time
+    for attempt in range(2):
+        try:
+            return emb.embed_documents(texts) if len(texts) > 1 else [emb.embed_query(texts[0])]
+        except Exception:
+            if attempt == 1:
+                raise
+            time.sleep(1.5)
 
 
 def _bridge_tables(selected: List[Any], qs, max_add: int = 2) -> List[Any]:

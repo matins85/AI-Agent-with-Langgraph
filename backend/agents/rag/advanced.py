@@ -195,32 +195,52 @@ def rerank(question: str, chunks: List[Dict[str, Any]],
 # ---------------------------------------------------------------------
 # Semantic cache
 # ---------------------------------------------------------------------
+def _cache_key(question: str, user_id) -> str:
+    """Exact-question key, per user: the same words from the same person."""
+    import hashlib
+    norm = " ".join(question.lower().split())
+    return hashlib.sha256(f"{user_id or ''}|{norm}".encode()).hexdigest()
+
+
 def cache_lookup(question: str, user_id: Optional[int] = None,
                  similarity: Optional[float] = None) -> Optional[Dict[str, Any]]:
-    """Return the cached {answer, sources, models_used, similarity}
-    for a question semantically close to this one, or None."""
+    """Return a cached answer for THIS user's same question, or None.
+
+    Default mode is exact (same words after normalising case/spacing):
+    questions that differ only in a month, a name or a number look almost
+    identical to a similarity search and would get each other's answers.
+    AGENT_SEMANTIC_CACHE_MODE=similar re-enables fuzzy matching.
+    Entries expire after AGENT_SEMANTIC_CACHE_TTL_HOURS (data changes)."""
+    from django.conf import settings as _s
+    if not getattr(_s, "AGENT_SEMANTIC_CACHE_ENABLED", False):
+        return None
     try:
+        from datetime import timedelta
         from agents.models import SemanticCacheEntry
-        from agents.llm_factory import get_embedding_model
-        from pgvector.django import CosineDistance
         from django.conf import settings
         from django.utils import timezone
 
-        threshold = similarity or getattr(settings, "AGENT_SEMANTIC_CACHE_SIMILARITY", 0.95)
-        qvec = get_embedding_model().embed_query(question)
-        hit = (
-            SemanticCacheEntry.objects
-            .filter(embedding__isnull=False)
-            .annotate(distance=CosineDistance("embedding", qvec))
-            .order_by("distance")
-            .first()
-        )
-        if not hit:
-            return None
-        sim = 1.0 - float(hit.distance)
-        if sim < threshold:
-            return None
-        # Bump stats
+        ttl = float(getattr(settings, "AGENT_SEMANTIC_CACHE_TTL_HOURS", 6))
+        fresh = SemanticCacheEntry.objects.filter(created_at__gte=timezone.now() - timedelta(hours=ttl))
+        mode = getattr(settings, "AGENT_SEMANTIC_CACHE_MODE", "exact")
+        sim = 1.0
+        if mode == "similar":
+            from agents.llm_factory import get_embedding_model
+            from pgvector.django import CosineDistance
+            threshold = similarity or getattr(settings, "AGENT_SEMANTIC_CACHE_SIMILARITY", 0.95)
+            qvec = get_embedding_model().embed_query(question)
+            hit = (fresh.filter(embedding__isnull=False, scores__user_id=user_id)
+                   .annotate(distance=CosineDistance("embedding", qvec))
+                   .order_by("distance").first())
+            if not hit:
+                return None
+            sim = 1.0 - float(hit.distance)
+            if sim < threshold:
+                return None
+        else:
+            hit = fresh.filter(question_hash=_cache_key(question, user_id)).first()
+            if not hit:
+                return None
         hit.hit_count = (hit.hit_count or 0) + 1
         hit.last_used_at = timezone.now()
         hit.save(update_fields=["hit_count", "last_used_at"])
@@ -239,27 +259,27 @@ def cache_lookup(question: str, user_id: Optional[int] = None,
 def cache_save(question: str, answer: str,
                sources: Optional[List] = None,
                models_used: Optional[List] = None,
-               scores: Optional[Dict] = None) -> None:
-    """Save a high-quality answer to the semantic cache so future similar
-    questions short-circuit the whole pipeline."""
+               scores: Optional[Dict] = None,
+               user_id: Optional[int] = None) -> None:
+    """Save an answer for this user's exact question."""
+    from django.conf import settings as _s
+    if not getattr(_s, "AGENT_SEMANTIC_CACHE_ENABLED", False):
+        return
     try:
-        import hashlib
         from agents.models import SemanticCacheEntry
         from agents.llm_factory import get_embedding_model
-
-        qhash = hashlib.sha256(" ".join(question.lower().split()).encode()).hexdigest()
-        # Dedupe on exact normalized question
-        if SemanticCacheEntry.objects.filter(question_hash=qhash).exists():
-            return
-        emb = get_embedding_model().embed_query(question)
         from common.jsonsafe import to_json_safe
+
+        qhash = _cache_key(question, user_id)
+        SemanticCacheEntry.objects.filter(question_hash=qhash).delete()  # replace stale
+        emb = get_embedding_model().embed_query(question)
         SemanticCacheEntry.objects.create(
             question_hash=qhash,
             question=question,
             answer=answer,
             sources=to_json_safe(sources or []),
             models_used=to_json_safe(models_used or []),
-            scores=to_json_safe(scores or {}),
+            scores=to_json_safe({**(scores or {}), "user_id": user_id}),
             embedding=emb,
         )
     except Exception as exc:
