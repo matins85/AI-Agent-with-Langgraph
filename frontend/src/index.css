@@ -489,3 +489,67 @@ code, pre, .mono { font-family: var(--font-mono); font-size: 13px; }
 .approval-preview th, .approval-preview td { padding: 6px 10px; text-align: left; border-bottom: 1px solid var(--border-hair); white-space: nowrap; }
 .approval-preview th { color: var(--text-secondary); font-weight: 600; background: var(--bg-sunken); }
 .approval-preview tr:last-child td { border-bottom: none; }
+
+/* ---- Conversation list (sidebar) ---- */
+.conv-group {
+  margin: 14px 8px 4px;
+  font-family: var(--font-sans);
+  letter-spacing: 0;
+  line-height: 1.4;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-tertiary);
+}
+.conv-item {
+  display: flex;
+  align-items: center;
+  border-radius: var(--radius);
+}
+.conv-item:hover, .conv-item:focus-within { background: var(--bg-muted); }
+.conv-item.is-active { background: var(--accent-muted); }
+.conv-item.is-active .conv-title { color: var(--accent-text); }
+.conv-open {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 4px 7px 8px;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-size: 13.5px;
+  text-align: left;
+  color: var(--text-primary);
+  cursor: pointer;
+  border-radius: var(--radius);
+}
+.conv-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.conv-pin { font-size: 11px; color: var(--text-tertiary); flex: none; }
+.conv-more {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  margin-right: 4px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--text-secondary);
+  cursor: pointer;
+  opacity: 0;
+}
+.conv-item:hover .conv-more, .conv-item:focus-within .conv-more,
+.conv-item.is-active .conv-more, .conv-more[aria-expanded="true"] { opacity: 1; }
+.conv-more:hover { background: var(--bg-sunken); }
+.conv-open:focus-visible, .conv-more:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.conv-rename { margin: 2px 0; }
+.conv-empty {
+  padding: 16px 8px;
+  font-size: 13px;
+  color: var(--text-tertiary);
+}
+.conv-more-btn { margin-top: 8px; color: var(--text-secondary); }
+@media (hover: none) { .conv-more { opacity: 1; } }

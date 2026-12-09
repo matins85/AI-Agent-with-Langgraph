@@ -13,7 +13,9 @@ class ConversationListCreateView(generics.ListCreateAPIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def get_queryset(self):
-        return Conversation.objects.filter(user=self.request.user, is_archived=False)
+        # Pinned first, then most recent activity (like a chat sidebar).
+        return (Conversation.objects.filter(user=self.request.user, is_archived=False)
+                .order_by("-is_pinned", "-updated_at"))
 
     def perform_create(self, serializer):
         serializer.save(user=self.request.user)
@@ -30,6 +32,8 @@ class ConversationDetailView(generics.RetrieveUpdateDestroyAPIView):
 class MessageListView(generics.ListAPIView):
     serializer_class = MessageSerializer
     permission_classes = [permissions.IsAuthenticated]
+    # A conversation is opened whole; paging at 20 cut long ones short.
+    pagination_class = None
 
     def get_queryset(self):
         return Message.objects.filter(

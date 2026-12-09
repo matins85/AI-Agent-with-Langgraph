@@ -7,8 +7,10 @@ import {
   FileTextOutlined,
   SettingOutlined,
   LogoutOutlined,
+  PlusOutlined,
 } from '@ant-design/icons'
 import { useAuthStore } from '@/stores/authStore'
+import { ConversationList } from './ConversationList'
 
 const { Sider, Content } = Layout
 
@@ -30,7 +32,7 @@ export function AppLayout() {
   return (
     <Layout style={{ height: '100vh', background: 'var(--bg-page)' }}>
       <Sider
-        width={232}
+        width={260}
         theme="light"
         style={{
           background: 'var(--bg-page)',
@@ -63,6 +65,16 @@ export function AppLayout() {
             </div>
           </div>
 
+          <div style={{ padding: '12px 12px 4px' }}>
+            <Button
+              icon={<PlusOutlined />}
+              onClick={() => navigate('/chat')}
+              style={{ width: '100%', justifyContent: 'flex-start' }}
+            >
+              New chat
+            </Button>
+          </div>
+
           <Menu
             mode="inline"
             selectedKeys={[selected]}
@@ -71,10 +83,20 @@ export function AppLayout() {
             style={{
               border: 'none',
               background: 'transparent',
-              padding: 8,
-              flex: 1,
+              padding: '0 8px 8px',
+              flex: 'none',
             }}
           />
+
+          <div style={{
+            flex: 1,
+            minHeight: 0,
+            overflowY: 'auto',
+            borderTop: '1px solid var(--border-hair)',
+            padding: '4px 8px 12px',
+          }}>
+            <ConversationList />
+          </div>
 
           <div style={{
             borderTop: '1px solid var(--border-hair)',

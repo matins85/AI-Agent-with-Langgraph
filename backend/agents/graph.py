@@ -784,7 +784,20 @@ def _get_or_create_conversation(user, conversation_id: Optional[str]) -> Convers
             return Conversation.objects.get(pk=conversation_id, user=user)
         except Conversation.DoesNotExist:
             pass
-    return Conversation.objects.create(user=user, title="New conversation")
+    return Conversation.objects.create(user=user, title=NEW_CONVERSATION_TITLE)
+
+
+NEW_CONVERSATION_TITLE = "New conversation"
+
+
+def _title_from(message: str, limit: int = 60) -> str:
+    """A sidebar title from the user's first message: the message itself,
+    tidied and cut at a word boundary."""
+    text = " ".join((message or "").split())
+    if len(text) <= limit:
+        return text or NEW_CONVERSATION_TITLE
+    cut = text[:limit].rsplit(" ", 1)[0] or text[:limit]
+    return cut.rstrip(" ,.;:-") + "…"
 
 
 def run_agent_stream(user, conversation_id: Optional[str], message: str,
@@ -804,10 +817,17 @@ def run_agent_stream(user, conversation_id: Optional[str], message: str,
         content=message,
     )
 
+    # Name the conversation after its first question, and move it to the
+    # top of the list (saving bumps "last activity").
+    if not conv.title or conv.title == NEW_CONVERSATION_TITLE:
+        conv.title = _title_from(message)
+    conv.save(update_fields=["title", "updated_at"])
+
     yield {
         "type": "conversation",
         "conversation_id": str(conv.id),
         "message_id": str(user_msg.id),
+        "title": conv.title,
     }
 
     # Was the agent waiting for an answer to a clarification question?

@@ -1,4 +1,7 @@
 import { useCallback } from 'react'
+import { useNavigate } from 'react-router-dom'
+import { useQueryClient } from '@tanstack/react-query'
+import { CONVERSATIONS_KEY } from '@/components/layout/ConversationList'
 import { streamChat } from '@/lib/sse'
 import { useChatStore } from '@/stores/chatStore'
 import type { Message } from '@/types'
@@ -12,6 +15,8 @@ export function useChatStream() {
     finishStreaming,
     setAbortController,
   } = useChatStore()
+  const navigate = useNavigate()
+  const queryClient = useQueryClient()
 
   const sendMessage = useCallback(
     async (text: string) => {
@@ -40,9 +45,20 @@ export function useChatStream() {
         },
         {
           signal: controller.signal,
-          onEvent: (event) => applyEvent(event),
+          onEvent: (event) => {
+            applyEvent(event)
+            if (event.type === 'conversation') {
+              // A new chat now exists: show it in the address bar and list.
+              const id = (event as any).conversation_id
+              if (id && !activeConversationId) navigate(`/chat/${id}`, { replace: true })
+              queryClient.invalidateQueries({ queryKey: CONVERSATIONS_KEY })
+            }
+          },
           onError: (err) => console.error('[stream]', err),
-          onComplete: () => finishStreaming(),
+          onComplete: () => {
+            finishStreaming()
+            queryClient.invalidateQueries({ queryKey: CONVERSATIONS_KEY })
+          },
         }
       )
     },
@@ -53,6 +69,8 @@ export function useChatStream() {
       applyEvent,
       finishStreaming,
       setAbortController,
+      navigate,
+      queryClient,
     ]
   )
 
