@@ -438,7 +438,7 @@ AGENT_ENRICHMENT_PAUSE_S = float(os.environ.get("AGENT_ENRICHMENT_PAUSE_S", "1")
 AGENT_MAX_ROWS_TO_LLM = int(os.environ.get("AGENT_MAX_ROWS_TO_LLM", "200"))
 RAG_TOP_K = int(os.environ.get("RAG_TOP_K", "12"))
 RAG_CANDIDATES_PER_QUERY = int(os.environ.get("RAG_CANDIDATES_PER_QUERY", "40"))
-AGENT_LLM_TIMEOUT_S = float(os.environ.get("AGENT_LLM_TIMEOUT_S", "45"))
+AGENT_LLM_TIMEOUT_S = float(os.environ.get("AGENT_LLM_TIMEOUT_S", "60"))
 AGENT_LLM_MAX_RETRIES = int(os.environ.get("AGENT_LLM_MAX_RETRIES", "1"))
 AGENT_REASONING_EFFORT = os.environ.get("AGENT_REASONING_EFFORT", "")
 # Choosing the data source: closeness at which both top sources are tried,
@@ -478,3 +478,6 @@ AGENT_PLAN_HISTORY_TURNS = int(os.environ.get("AGENT_PLAN_HISTORY_TURNS", "4"))
 # Saving what users said a word means (answers to the agent's questions) so
 # OTHER conversations use it too. Off: each conversation starts fresh.
 AGENT_REMEMBER_MEANINGS = os.environ.get("AGENT_REMEMBER_MEANINGS", "0") == "1"
+# Longest the answer waits for the chart-design model before using the
+# simple chart (a chart is an extra; the answer must not wait for it).
+AGENT_CHART_TIMEOUT_S = float(os.environ.get("AGENT_CHART_TIMEOUT_S", "30"))

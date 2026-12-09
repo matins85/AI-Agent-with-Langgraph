@@ -11,6 +11,7 @@ model is unavailable, a simple shape-based fallback is used.
 from __future__ import annotations
 
 import json
+import concurrent.futures as _futures
 import logging
 from typing import Any, Dict, List, Optional
 
@@ -145,6 +146,11 @@ def _describe_columns(cols, rows, numeric) -> str:
     return "\n".join(lines)
 
 
+# Runs the chart-design call with a hard time limit (a slow call is left
+# to finish in the background; the answer does not wait for it).
+_CHART_POOL = _futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="chart")
+
+
 def _ask_model(question, kind, cols, rows, numeric) -> Optional[dict]:
     try:
         from django.conf import settings
@@ -154,12 +160,24 @@ def _ask_model(question, kind, cols, rows, numeric) -> Optional[dict]:
         from llm_models.models import LLMRole
         _, llm = get_llm_for_role(LLMRole.ROUTING)
         llm = _with_output_cap(llm, int(getattr(settings, "AGENT_CHART_MAX_TOKENS", 600)))
+        try:
+            # One attempt only: a chart is an extra, the answer must not wait for retries.
+            llm = llm.model_copy(update={"max_retries": 0})
+        except Exception:
+            pass
         prompt = _PROMPT.format(question=question, kind=kind, n=len(rows),
                                 columns=_describe_columns(cols, rows, numeric),
                                 types=", ".join(CHART_TYPES),
                                 map_styles=", ".join(MAP_STYLES),
                                 boundaries=_boundaries_summary())
-        resp = llm_call.invoke(llm, prompt, "chart design")
+        limit = float(getattr(settings, "AGENT_CHART_TIMEOUT_S", 15))
+        from agents.trace import submit, note
+        try:
+            resp = submit(_CHART_POOL, llm_call.invoke, llm, prompt, "chart design").result(timeout=limit)
+        except _futures.TimeoutError:
+            note(f"chart: design model took over {limit:.0f}s - used the simple chart instead")
+            logger.warning("Chart design took over %ss; using shape-based fallback", limit)
+            return None
         raw = resp.content if hasattr(resp, "content") else str(resp)
         start, end = raw.find("{"), raw.rfind("}")
         return json.loads(raw[start:end + 1]) if start != -1 and end != -1 else None
