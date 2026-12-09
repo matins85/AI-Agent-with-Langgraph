@@ -221,6 +221,7 @@ def generate_sql(
 
     `tables`: already-matched tables (skips a second search).
     `feedback`: what went wrong with the previous attempt, for a retry."""
+    _tables_in = tables
     if not tables:
         tables = find_relevant_tables(question, datasource_ids=datasource_ids, limit=5)
     if not tables:
@@ -327,6 +328,22 @@ def generate_sql(
     table_ids = [t["table_id"] for t in tables]
     if sql.lstrip().upper().startswith("CLARIFY"):
         clar = _parse_clarify(sql, table_ids)
+        pointer = _points_elsewhere(clar) if clar and not feedback else None
+        if pointer:
+            # The user named something, and the model looked for it in a
+            # column of ids. Asking them "what did you mean" can't help;
+            # look it up in the table the ids point to instead.
+            note(f"query writing: '{clar['term']}' was looked for in an id column "
+                 f"({clar.get('column')}); retrying through the link to {pointer}")
+            return generate_sql(
+                question, datasource_ids=datasource_ids, mode=mode,
+                hint_tables=hint_tables, exhaustive=exhaustive, tables=_tables_in,
+                feedback=(f'"{clar["term"]}" is not stored in the column {clar.get("column")}: '
+                          f"that column holds ids pointing to {pointer}. Join to {pointer} "
+                          f'and find "{clar["term"]}" in the column of that table that holds '
+                          "the human-readable name or label (choose it from its columns "
+                          "and their meanings)."),
+                question_plan=question_plan, concept_map=concept_map)
         if clar:
             clar.update(success=False, needs_clarification=True,
                         datasource_id=str(datasource.id), table_ids=table_ids)
@@ -624,6 +641,29 @@ def _link_lines(intel: Dict[str, Any], limit: int = 8) -> List[str]:
     return out
 
 
+def _outside_link_lines(intel: Dict[str, Any], shown_ids, limit: int = 4,
+                        max_cols: int = 12) -> List[str]:
+    """For links that point at a table NOT in the prompt, list that
+    table's columns (with meanings, briefly), so the query writer can
+    join to it — e.g. to look a record up by its name when this table
+    only stores the id that points to it."""
+    from datasources.models import SchemaColumn
+    out, seen = [], set(shown_ids)
+    for l in intel.get("relationships") or []:
+        tid = l.get("to_table_id")
+        if not tid or tid in seen or len(out) >= limit:
+            continue
+        seen.add(tid)
+        cols = list(SchemaColumn.objects.filter(table_id=tid)
+                    .values_list("name", "data_type", "description")[:max_cols])
+        if not cols:
+            continue
+        tgt = f"{l['to_schema']}.{l['to_table']}" if l.get("to_schema") else l["to_table"]
+        desc = "; ".join(f"{n} {t}" + (f" ({d[:50]})" if d else "") for n, t, d in cols)
+        out.append(f"    - {tgt}: {desc}")
+    return out
+
+
 def _render_schema_context(tables: List[Dict[str, Any]], compact: bool = False) -> str:
     """Turn Schema Intelligence into a prompt chunk. `compact` keeps what
     matters most (columns, meanings, example values, a few pitfalls) and
@@ -679,6 +719,10 @@ def _render_schema_context(tables: List[Dict[str, Any]], compact: bool = False) 
         if links:
             lines.append("  LINKS to other tables (verified against the data; use for joins):")
             lines.extend(links)
+            outside = _outside_link_lines(intel, {x["table_id"] for x in tables})
+            if outside:
+                lines.append("  Linked tables not listed above (you may join them; their columns):")
+                lines.extend(outside)
         if intel.get("gotchas"):
             lines.append("  GOTCHAS (apply these):")
             for g in (intel["gotchas"][:3] if compact else intel["gotchas"]):
@@ -975,6 +1019,10 @@ Understanding the user — think like an analyst:
   IN (...) in SQL, $in in MongoDB). For free-text/name fields, a
   case-insensitive partial match is fine (ILIKE '%...%' in SQL,
   {"$regex": "...", "$options": "i"} in MongoDB).
+- When the user names a specific record (a person, item, place, ...) by a
+  name, handle or label, but the column you would filter holds ids that
+  point to another table, join through the link to that table and filter
+  on its readable column there. Never compare a name to an id column.
 - Prefer a reasonable interpretation over asking. Ask ONLY when nothing in
   the data plausibly fits an idea, or when two readings are about equally
   likely AND would give very different answers. Then reply inside the code
@@ -987,6 +1035,25 @@ Output format (this overrides any earlier format instruction):
   (no table or column names, no code), how you interpreted the user's terms
   and what you counted (or "ASSUMPTIONS: none"). Then the code fence.
 """
+
+
+def _points_elsewhere(clar: Dict[str, Any]) -> Optional[str]:
+    """If the column the model wanted to ask about only holds ids that
+    point to another table (a verified link or a declared foreign key),
+    return that table's name; otherwise None."""
+    if not clar or not clar.get("column_id"):
+        return None
+    try:
+        from datasources.models import SchemaColumn
+        col = SchemaColumn.objects.select_related("table").get(pk=clar["column_id"])
+    except Exception:
+        return None
+    for l in (col.table.intelligence or {}).get("relationships") or []:
+        if l.get("column") == col.name and l.get("to_table"):
+            return f"{l['to_schema']}.{l['to_table']}" if l.get("to_schema") else l["to_table"]
+    if col.is_foreign_key and col.foreign_key_ref:
+        return ".".join(col.foreign_key_ref.split(".")[:-1]) or None
+    return None
 
 
 def _parse_clarify(text: str, table_ids: List[int]) -> Optional[Dict[str, Any]]:

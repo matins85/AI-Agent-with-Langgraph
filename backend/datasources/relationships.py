@@ -6,8 +6,10 @@ user explains it. Here we find links the way a person would:
 
   1. Candidates: a field whose name resembles another table's name (names
      are split into parts — snake_case, camelCase, digits — and compared by
-     spelling similarity; no fixed word lists), or a field with the same
-     name as another table's key. Declared foreign keys are always kept.
+     spelling similarity; no fixed word lists), a field with the same name
+     as another table's key, a field whose written meaning names another
+     table, or a field whose values have the same shape as another table's
+     long unique-style key values. Declared foreign keys are always kept.
   2. Proof: sample real values of the field and check how many exist in
      the other table's key. Only links whose values actually match are
      kept (AGENT_REL_MIN_MATCH, default 80%).
@@ -58,6 +60,43 @@ def name_affinity(column: str, table: str) -> float:
     return best
 
 
+def _samples(col) -> List[str]:
+    """A few stored values of a column, from its saved statistics."""
+    st = col.statistics or {}
+    vals = (st.get("sample_values") or st.get("top_values")
+            or list((st.get("distribution") or {}).keys()) or [])
+    return [str(v) for v in vals if v is not None and str(v).strip()][:20]
+
+
+def _id_shape(values: List[str]):
+    """(average length) when the values look like long, unique-style ids
+    — not plain counting numbers and not text with spaces; else None.
+    Judged from the values themselves, not from type names."""
+    if len(values) < 3:
+        return None
+    if any(v.isdigit() or " " in v.strip() for v in values):
+        return None
+    avg = sum(len(v) for v in values) / len(values)
+    return avg if avg >= 8 else None
+
+
+def _same_id_shape(col, key) -> bool:
+    """The key holds long unique-style ids, and this column's values look
+    the same (similar length). Only then can a value check be trusted
+    without any hint from the names; the check itself proves the link."""
+    k_len = _id_shape(_samples(key))
+    c_len = _id_shape(_samples(col))
+    return bool(k_len and c_len and abs(k_len - c_len) <= 0.2 * k_len)
+
+
+def description_affinity(description: str, table: str) -> float:
+    """How much a column's written meaning (from schema enrichment) names
+    another table — e.g. a column described as identifying a kind of
+    record that is the other table. Compares words, no fixed lists."""
+    words = [w for w in re.split(r"[^A-Za-z0-9]+", (description or "").lower()) if len(w) >= 3]
+    return max((name_affinity(w, table) for w in words[:40]), default=0.0)
+
+
 def _key_columns(table) -> List[Any]:
     """Columns that identify a row: primary keys, or columns whose values
     are (almost) all different."""
@@ -104,11 +143,25 @@ def _candidates(tables) -> List[Tuple[Any, Any, Any, float, bool]]:
                 for k in keys.get(b.id, []):
                     same_name = col.name.lower() == k.name.lower() and not k.is_primary_key
                     aff = 1.0 if same_name else name_affinity(col.name, b.table_name)
-                    if aff >= min_aff:
+                    worth_checking = aff >= min_aff
+                    if not worth_checking:
+                        # The name doesn't say where it points. Still
+                        # worth checking when its meaning names the other
+                        # table, or when both hold long unique-style ids
+                        # of the same shape — those only match if they
+                        # really refer to each other.
+                        d_aff = description_affinity(col.description, b.table_name)
+                        if d_aff >= min_aff:
+                            aff, worth_checking = d_aff * 0.95, True
+                        elif k.is_primary_key and _same_id_shape(col, k):
+                            aff, worth_checking = 0.5, True
+                    if worth_checking:
                         scored.append((aff, b, k))
             scored.sort(key=lambda x: -x[0])
             for aff, b, k in scored[:per_col]:
                 out.append((a, col, b, k, aff, False))
+    # Strongest evidence first, so the check limit never drops a likely link.
+    out.sort(key=lambda x: (not x[5], -x[4]))
     return out
 
 
