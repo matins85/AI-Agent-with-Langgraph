@@ -29,6 +29,8 @@ doesn't need to change.
 """
 from __future__ import annotations
 import json
+
+from common.jsonsafe import to_json_safe
 import logging
 import re
 from typing import Dict, Any, List, Optional, Protocol
@@ -242,7 +244,7 @@ class DbRowHandler:
         from agents.rag.vector import find_relevant_tables
         question = state.get("reformulated_message") or state.get("raw_message", "")
         if classification.get("value_changes"):
-            question += "\n(Values given by the user: " + json.dumps(classification["value_changes"]) + ")"
+            question += "\n(Values given by the user: " + json.dumps(to_json_safe(classification["value_changes"])) + ")"
         tables = find_relevant_tables(question, limit=6, user_id=state.get("user_id"),
                                       datasource_ids=state.get("datasource_ids"),
                                       subjects=(state.get("question_plan") or {}).get("subjects") or [])
@@ -533,8 +535,10 @@ def mutation_planner(state: Dict[str, Any]) -> Dict[str, Any]:
             message_id=s["message_id"],
             action_type=f"{target_type}:{action}",
             target=target_label,
-            planned_query=json.dumps(payload),
-            affected_rows_preview=preview.get("rows") or [],
+            planned_query=json.dumps(to_json_safe(payload)),
+            # Rows come straight from the user's data (dates, ids, decimals):
+            # make them storable first.
+            affected_rows_preview=to_json_safe(preview.get("rows") or []),
             estimated_affected_count=preview.get("rowcount"),
             status="pending",
         )
@@ -640,7 +644,7 @@ def execute_mutation(state: Dict[str, Any]) -> Dict[str, Any]:
                 result = {"success": False, "error": str(exc)[:300], "operation": action}
 
         approval.status = "executed" if result.get("success") else "failed"
-        approval.execution_result = result
+        approval.execution_result = to_json_safe(result)
         approval.resolved_at = timezone.now()
         approval.save(update_fields=["status", "execution_result", "resolved_at"])
         return {"mutation_result": result}

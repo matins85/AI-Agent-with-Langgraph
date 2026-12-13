@@ -24,6 +24,8 @@ def to_json_safe(value: Any, _depth: int = 0) -> Any:
     if isinstance(value, float):
         return None if (math.isnan(value) or math.isinf(value)) else value
     if isinstance(value, (_dt.datetime, _dt.date, _dt.time)):
+        if value != value:      # an empty date from pandas (NaT) is not equal to itself
+            return None
         return value.isoformat()
     if isinstance(value, _dt.timedelta):
         return value.total_seconds()
@@ -42,6 +44,13 @@ def to_json_safe(value: Any, _depth: int = 0) -> Any:
         return {str(k): to_json_safe(v, _depth + 1) for k, v in value.items()}
     if isinstance(value, (list, tuple, set, frozenset)):
         return [to_json_safe(v, _depth + 1) for v in value]
+    # MongoDB's internal Timestamp: a moment in time.
+    as_dt = getattr(value, "as_datetime", None)
+    if callable(as_dt):
+        try:
+            return as_dt().isoformat()
+        except Exception:
+            pass
     # numpy scalars, MongoDB ObjectId/Decimal128, etc.
     for attr in ("item", "to_decimal"):
         fn = getattr(value, attr, None)

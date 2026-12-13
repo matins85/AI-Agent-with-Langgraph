@@ -397,7 +397,7 @@ def _mark_enrichment(table: SchemaTable, status: str, detail: str = "") -> None:
     intel["enrichment"] = {"status": status, "detail": detail[:300],
                            "at": timezone.now().isoformat()}
     table.intelligence = to_json_safe(intel)
-    SchemaTable.objects.filter(pk=table.pk).update(intelligence=intel)
+    SchemaTable.objects.filter(pk=table.pk).update(intelligence=table.intelligence)
 
 
 def _enrich_descriptions(table: SchemaTable, force: bool = False) -> bool:

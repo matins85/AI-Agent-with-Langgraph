@@ -3,9 +3,9 @@ Tabular ingest — Excel/CSV uploads go into Postgres as real tables so
 the SQL agent can query them exactly like any connected datasource.
 
 Flow:
-    file (.xlsx/.xls/.csv)
-        → pandas DataFrame (type inference)
-        → CREATE TABLE in uploads.<slug>
+    file (.xlsx/.xls/.csv/.tsv/.json/.parquet)
+        → sheet_reader: every sheet holding a table → clean headers + types
+        → CREATE TABLE in uploads.<slug> (one per sheet)
         → bulk INSERT
         → register SchemaTable so the agent discovers it
         → mark Document.status = "ready" with a pointer to the table
@@ -25,6 +25,8 @@ import pandas as pd
 from django.db import connection, transaction
 from django.utils import timezone
 
+from common.jsonsafe import to_json_safe
+
 logger = logging.getLogger(__name__)
 
 UPLOADS_SCHEMA = "uploads"
@@ -36,85 +38,6 @@ def _slug(name: str) -> str:
     if not s or not s[0].isalpha():
         s = "col_" + s
     return s[:50]
-
-
-def _dtype_to_pg(series: pd.Series) -> str:
-    dt = series.dtype
-    if pd.api.types.is_bool_dtype(dt):     return "BOOLEAN"
-    if pd.api.types.is_integer_dtype(dt):  return "BIGINT"
-    if pd.api.types.is_float_dtype(dt):    return "DOUBLE PRECISION"
-    if pd.api.types.is_datetime64_any_dtype(dt): return "TIMESTAMP"
-    # Fallback for strings / mixed / object dtype
-    return "TEXT"
-
-
-def _read_with_smart_header(reader, **kwargs) -> pd.DataFrame:
-    """Try header=0, and if most columns come out as 'Unnamed: N' (meaning
-    the first row was blank and the real headers are below), scan the
-    first 10 rows for one that looks like a header row and use it."""
-    df = reader(**kwargs)
-    unnamed = sum(1 for c in df.columns if str(c).startswith("Unnamed"))
-    if unnamed > len(df.columns) / 2:
-        # Re-read raw and find the header row
-        raw = reader(header=None, **kwargs)
-        for i in range(min(10, len(raw))):
-            row = raw.iloc[i]
-            # Header candidate: all values are non-null strings, no numeric types
-            non_null = row.dropna()
-            if len(non_null) >= len(row) * 0.7 and all(
-                isinstance(v, str) and v.strip() for v in non_null
-            ):
-                df = reader(header=i, **kwargs)
-                break
-    return df
-
-
-def _read_excel_best_sheet(path: str, engine: str) -> pd.DataFrame:
-    """Read an Excel file that may have several sheets. We load every
-    sheet and keep the one with the most data rows — the common case
-    where sheet 1 is a cover/summary/notes page and the real table is on
-    a later sheet would otherwise silently lose all the data. Logs how
-    many sheets were found so multi-sheet files are visible in the log."""
-    all_sheets = pd.read_excel(path, sheet_name=None, engine=engine, header=None)
-    if not all_sheets:
-        raise ValueError("Excel file has no sheets.")
-    if len(all_sheets) > 1:
-        logger.info("Excel has %d sheets (%s) — using the largest.",
-                    len(all_sheets), ", ".join(list(all_sheets)[:8]))
-    # Pick the sheet with the most non-empty rows.
-    best_name = max(
-        all_sheets,
-        key=lambda nm: all_sheets[nm].dropna(how="all").shape[0],
-    )
-    # Re-read that one sheet WITH smart header detection.
-    return _read_with_smart_header(
-        pd.read_excel, io=path, engine=engine, sheet_name=best_name,
-    )
-
-
-def _load_frame(path: str, mime: str) -> pd.DataFrame:
-    suffix = Path(path).suffix.lower()
-    if suffix in {".xlsx", ".xlsm"} or "spreadsheet" in (mime or ""):
-        return _read_excel_best_sheet(path, engine="openpyxl")
-    if suffix == ".xls":
-        return _read_excel_best_sheet(path, engine="xlrd")
-    if suffix == ".csv" or "csv" in (mime or ""):
-        return _read_with_smart_header(pd.read_csv, filepath_or_buffer=path)
-    if suffix == ".tsv":
-        return _read_with_smart_header(pd.read_csv, filepath_or_buffer=path, sep="\t")
-    if suffix == ".parquet":
-        return pd.read_parquet(path)
-    if suffix == ".json":
-        # Smart JSON: tabular if it's a list of flat objects.
-        import json as _json
-        with open(path, encoding="utf-8") as f:
-            data = _json.load(f)
-        if isinstance(data, list) and data and isinstance(data[0], dict) and \
-                all(isinstance(v, (str, int, float, bool, type(None)))
-                    for v in data[0].values()):
-            return pd.DataFrame(data)
-        raise ValueError("JSON isn't a flat list-of-objects; use vector RAG")
-    raise ValueError(f"tabular_ingest doesn't handle {suffix}")
 
 
 def is_tabular_candidate(path: str) -> bool:
@@ -133,32 +56,30 @@ def is_tabular_candidate(path: str) -> bool:
     return False
 
 
-def _compute_column_stats(df: pd.DataFrame, col: str) -> Dict[str, Any]:
+def _compute_column_stats(df: pd.DataFrame, col: str, pg_type: str = "") -> Dict[str, Any]:
     """Per-column stats that make the SQL agent data-aware: how many
-    distinct values, how often it's null, example values, and the range
-    for numbers. Without this the agent knows a column EXISTS but has no
-    idea what's IN it — so it can't filter on real values."""
+    distinct values, how often it's empty, example values, and the range
+    for numbers and dates. Without this the agent knows a column EXISTS
+    but has no idea what's IN it — so it can't filter on real values."""
     s = df[col]
     n = len(s)
     non_null = s.dropna()
     stats: Dict[str, Any] = {
         "null_count": int(n - len(non_null)),
         "null_percentage": round((n - len(non_null)) / n * 100, 1) if n else 0.0,
-        "distinct_count": int(non_null.nunique()),
     }
-    # Example values — the single most useful signal. Show up to 8 of the
-    # most common actual values so the model learns "this column holds values like X, Y, Z"
-    # and can filter correctly.
     try:
+        stats["distinct_count"] = int(non_null.nunique())
+        # The most common actual values: "this column holds values like X, Y, Z".
         top = non_null.value_counts().head(8).index.tolist()
         stats["sample_values"] = [_json_safe(v) for v in top]
     except Exception:
         pass
-    # Numeric range helps with "greater than", "between", "highest".
-    if pd.api.types.is_numeric_dtype(s) and len(non_null):
+    if len(non_null) and pg_type in ("BIGINT", "NUMERIC", "DOUBLE PRECISION",
+                                     "DATE", "TIMESTAMP", "TIMESTAMPTZ", "TIME"):
         try:
-            stats["min"] = float(non_null.min())
-            stats["max"] = float(non_null.max())
+            stats["min"] = _json_safe(min(non_null))
+            stats["max"] = _json_safe(max(non_null))
         except Exception:
             pass
     return stats
@@ -198,92 +119,78 @@ def _sample_rows(df: pd.DataFrame, limit: int = 5) -> List[Dict[str, Any]]:
 
 
 def ingest_tabular(document) -> Dict[str, Any]:
-    """Load the document's file into a Postgres table + register schema.
+    """Load the document's file into Postgres table(s) + register schema.
 
-    Returns a summary dict the caller can store on the Document row.
-    """
-    df = _load_frame(document.file.path, document.mime_type)
-    if df.empty:
-        raise ValueError("Spreadsheet is empty.")
+    Every sheet that holds a table becomes its own table (see
+    sheet_reader for how headers, names and types are decided — from the
+    sheet's structure and the values' shapes, never from words).
+    Returns a summary dict the caller can store on the Document row."""
+    from .sheet_reader import read_grids, table_from_grid, build_table
 
-    # Normalise column names and drop entirely-empty columns
-    df = df.dropna(axis=1, how="all")
-    original_cols = list(df.columns)
-    df.columns = [_slug(str(c)) for c in df.columns]
-    # Deduplicate collisions ("foo", "foo" → "foo", "foo_2")
-    seen: Dict[str, int] = {}
-    new_cols: List[str] = []
-    for c in df.columns:
-        n = seen.get(c, 0) + 1
-        seen[c] = n
-        new_cols.append(c if n == 1 else f"{c}_{n}")
-    df.columns = new_cols
+    found = []
+    for sheet, grid in read_grids(document.file.path, document.mime_type):
+        t = table_from_grid(grid)
+        if t:
+            found.append((sheet, *t))
+    if not found:
+        raise ValueError("No table was found in this file: it is empty, or holds only "
+                         "headers, a title or notes.")
 
-    # One stable table per document: filename slug + the document's own id.
-    # Re-processing the same document replaces its table instead of adding
-    # another copy with a new random suffix.
-    base = _slug(Path(document.title).stem) or "upload"
+    base = _slug(Path(document.title).stem)[:30].rstrip("_")
+    if base.startswith("col_") and len(base) <= 4:
+        base = "upload"
     doc_key = uuid.UUID(str(document.id)).hex[:8]
-    table = f"{base}_{doc_key}"
-    columns = [(c, _dtype_to_pg(df[c])) for c in df.columns]
+    multi = len(found) > 1
+    planned, used = [], set()
+    for i, (sheet, _, _) in enumerate(found, 1):
+        part = (_slug(sheet)[:20].rstrip("_") if sheet else "") or f"sheet{i}"
+        name = f"{base}_{part}_{doc_key}" if multi else f"{base}_{doc_key}"
+        while name in used:
+            name = f"{base}_{part}{i}_{doc_key}"
+        used.add(name)
+        planned.append(name)
+
     source_hash = _file_hash(document.file.path)
+    replaced = _drop_previous_copies(document, set(planned), source_hash)
 
-    replaced = _drop_previous_copies(document, table, source_hash)
+    results = []
+    for (sheet, headers, rows), table in zip(found, planned):
+        originals, names, types, tuples, frame = build_table(headers, rows)
+        with transaction.atomic(), connection.cursor() as cur:
+            cur.execute(f'CREATE SCHEMA IF NOT EXISTS "{UPLOADS_SCHEMA}"')
+            cur.execute(f'DROP TABLE IF EXISTS "{UPLOADS_SCHEMA}"."{table}"')
+            col_sql = ", ".join(f'"{n}" {t}' for n, t in zip(names, types))
+            cur.execute(f'CREATE TABLE "{UPLOADS_SCHEMA}"."{table}" '
+                        f'(_row_id BIGSERIAL PRIMARY KEY, {col_sql})')
+            placeholders = ", ".join(
+                "%s::jsonb" if t == "JSONB" else "%s" for t in types)
+            col_list = ", ".join(f'"{n}"' for n in names)
+            insert_sql = (f'INSERT INTO "{UPLOADS_SCHEMA}"."{table}" '
+                          f'({col_list}) VALUES ({placeholders})')
+            # Batches keep each statement small for big files.
+            for start in range(0, len(tuples), 500):
+                cur.executemany(insert_sql, tuples[start:start + 500])
 
-    with transaction.atomic(), connection.cursor() as cur:
-        cur.execute(f'CREATE SCHEMA IF NOT EXISTS "{UPLOADS_SCHEMA}"')
-        cur.execute(f'DROP TABLE IF EXISTS "{UPLOADS_SCHEMA}"."{table}"')
-        col_sql = ", ".join(f'"{n}" {t}' for n, t in columns)
-        cur.execute(
-            f'CREATE TABLE "{UPLOADS_SCHEMA}"."{table}" '
-            f'(_row_id BIGSERIAL PRIMARY KEY, {col_sql})'
-        )
+        columns = list(zip(names, types))
+        _register_schema(document, table, originals, columns, len(tuples),
+                         sample_rows=_sample_rows(frame),
+                         col_stats={n: _compute_column_stats(frame, n, t) for n, t in columns},
+                         source_hash=source_hash, sheet_name=sheet if multi else "")
+        results.append({"schema": UPLOADS_SCHEMA, "table": table, "sheet": sheet,
+                        "row_count": len(tuples),
+                        "columns": [{"original": o, "sql_name": n, "type": t}
+                                    for o, (n, t) in zip(originals, columns)]})
 
-        # Bulk insert in batches of 500 so a huge file doesn't blow the
-        # single-statement size limit or hold the lock too long.
-        records = df.where(pd.notnull(df), None).to_dict("records")
-        placeholders = ", ".join(["%s"] * len(df.columns))
-        col_list = ", ".join('"' + n + '"' for n, _ in columns)
-        insert_sql = (
-            f'INSERT INTO "{UPLOADS_SCHEMA}"."{table}" '
-            f'({col_list}) VALUES ({placeholders})'
-        )
-        batch: List[Tuple] = []
-        for rec in records:
-            batch.append(tuple(rec.get(c) for c in df.columns))
-            if len(batch) >= 500:
-                cur.executemany(insert_sql, batch)
-                batch.clear()
-        if batch:
-            cur.executemany(insert_sql, batch)
-
-    # Compute data-awareness: sample rows + per-column stats. This is what
-    # lets the agent actually answer questions about the data's CONTENT,
-    # not just its column names.
-    sample_rows = _sample_rows(df)
-    col_stats = {c: _compute_column_stats(df, c) for c in df.columns}
-
-    # Register the table with Schema Intelligence so the SQL agent
-    # discovers it on its next relevant-tables scan.
-    _register_schema(document, table, original_cols, columns, len(df),
-                     sample_rows=sample_rows, col_stats=col_stats,
-                     source_hash=source_hash)
-
-    return {
-        "schema": UPLOADS_SCHEMA,
-        "table": table,
-        "columns": [{"original": o, "sql_name": n, "type": t}
-                    for o, (n, t) in zip(original_cols, columns)],
-        "row_count": int(len(df)),
-        "replaced": replaced,
-    }
+    main = max(results, key=lambda r: r["row_count"])
+    return {**main, "tables": results,
+            "row_count": sum(r["row_count"] for r in results), "replaced": replaced}
 
 
 def _register_schema(document, table_name: str, original_cols: List[str],
                      columns: List[Tuple[str, str]], row_count: int,
                      sample_rows: List[Dict[str, Any]] | None = None,
                      col_stats: Dict[str, Dict[str, Any]] | None = None,
-                     source_hash: str = ""):
+                     source_hash: str = "", sheet_name: str = ""):
     """Create the SchemaTable + SchemaColumn rows the agent uses to
     find relevant tables. Points at the app's own Postgres via a
     special DataSource row that we create once and reuse."""
@@ -335,17 +242,21 @@ def _register_schema(document, table_name: str, original_cols: List[str],
         table_name=table_name,
         description=(
             f"From uploaded file \"{document.title}\" "
+            + (f"(sheet \"{sheet_name}\") " if sheet_name else "")
+            +
             f"({row_count:,} rows). Original column headers: "
             f"{', '.join(original_cols[:10])}"
             + (" …" if len(original_cols) > 10 else "")
         ),
         # Store sample rows in intelligence so the SQL prompt can show the
         # model what the data actually looks like.
-        intelligence={"sample_rows": sample_rows or [],
+        # Spreadsheet values (dates, numpy numbers, empty cells) are made
+        # JSON-safe first, or saving fails.
+        intelligence=to_json_safe({"sample_rows": sample_rows or [],
                       "document_id": str(document.id),
                       "source_hash": source_hash,
                       # Placeholder text above: enrichment should replace it.
-                      "description_source": "placeholder"},
+                      "description_source": "placeholder"}),
         row_count=row_count,
         last_synced=timezone.now(),
     )
@@ -360,7 +271,8 @@ def _register_schema(document, table_name: str, original_cols: List[str],
             is_nullable=True,
             # Per-column stats (sample values, distinct count, range) so
             # the agent knows what values live in each column.
-            statistics={**col_stats.get(sql_name, {}), "original_header": str(original)},
+            statistics=to_json_safe({**col_stats.get(sql_name, {}),
+                                     "original_header": str(original)}),
         )
     return tbl
 
@@ -408,7 +320,7 @@ def drop_upload_table(table_name: str) -> None:
     SchemaTable.objects.filter(schema_name=UPLOADS_SCHEMA, table_name=table_name).delete()
 
 
-def _drop_previous_copies(document, new_table: str, source_hash: str) -> List[str]:
+def _drop_previous_copies(document, new_tables, source_hash: str) -> List[str]:
     """Before importing, remove tables that are copies of this upload:
     an earlier import of this same document, or an earlier upload of the
     exact same file contents (same bytes). Different files that only share
@@ -420,7 +332,7 @@ def _drop_previous_copies(document, new_table: str, source_hash: str) -> List[st
         q |= Q(intelligence__source_hash=source_hash)
     dropped = []
     for st in SchemaTable.objects.filter(Q(schema_name=UPLOADS_SCHEMA) & q):
-        if st.table_name != new_table:
+        if st.table_name not in new_tables:
             drop_upload_table(st.table_name)
             dropped.append(st.table_name)
     if dropped:

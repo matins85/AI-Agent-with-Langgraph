@@ -19,7 +19,7 @@ def memory_update(state: Dict[str, Any]) -> Dict[str, Any]:
             return {}
 
         msg.content = s.get("response", msg.content)
-        msg.scores = s.get("scores", {})
+        msg.scores = to_json_safe(s.get("scores", {}))
         msg.reformulated_query = s.get("reformulated_message", "")
         # Merge, never overwrite: a pending clarification question (and any
         # approval/chart already saved on this message) must survive, or the

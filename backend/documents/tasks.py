@@ -53,13 +53,20 @@ def process_document(document_id: str):
             doc.status = "ready"
             doc.chunk_count = summary["row_count"]
             doc.page_count = None
-            doc.error_message = (
-                f"Imported as table "
-                f"{summary['schema']}.{summary['table']} "
-                f"({summary['row_count']:,} rows, "
-                f"{len(summary['columns'])} columns). "
-                f"Ask the agent about this data as you would any database."
-            )
+            tables = summary.get("tables") or [summary]
+            if len(tables) > 1:
+                parts = ", ".join(f"\"{t.get('sheet') or t['table']}\" ({t['row_count']:,} rows)"
+                                  for t in tables)
+                doc.error_message = (f"Imported {len(tables)} sheets as tables: {parts}. "
+                                     f"Ask the agent about this data as you would any database.")
+            else:
+                doc.error_message = (
+                    f"Imported as table "
+                    f"{summary['schema']}.{summary['table']} "
+                    f"({summary['row_count']:,} rows, "
+                    f"{len(summary['columns'])} columns). "
+                    f"Ask the agent about this data as you would any database."
+                )
             doc.save(update_fields=[
                 "status", "chunk_count", "page_count", "error_message",
             ])
@@ -81,7 +88,12 @@ def process_document(document_id: str):
         except Exception as exc:
             logger.exception("Tabular ingest failed for %s", doc.title)
             doc.status = "failed"
-            doc.error_message = f"Tabular ingest failed: {exc}"[:500]
+            # Our own checks raise ValueError with a plain reason; anything
+            # else is unexpected, so say so without a technical dump.
+            reason = str(exc) if isinstance(exc, ValueError) else (
+                f"something in the file couldn't be stored ({type(exc).__name__}). "
+                "The details are in the server log.")
+            doc.error_message = f"Couldn't import this file as a table: {reason}"[:500]
             doc.save(update_fields=["status", "error_message"])
             return {"error": str(exc)[:300]}
 
