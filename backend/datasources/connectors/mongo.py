@@ -150,18 +150,21 @@ class MongoConnector(BaseConnector):
         spec = json_util.loads(query)
         op = spec.get("op")
         collection = self.db[spec["collection"]]
+        from django.conf import settings as _settings
+        # A time limit, so a heavy operation can't hang the answer.
+        ms = int(float(getattr(_settings, "AGENT_QUERY_TIMEOUT_S", 60)) * 1000)
 
         if op == "find":
-            cursor = collection.find(spec.get("filter", {}), spec.get("projection"))
+            cursor = collection.find(spec.get("filter", {}), spec.get("projection")).max_time_ms(ms)
             if spec.get("sort"):
                 srt = spec["sort"]
                 cursor = cursor.sort(list(srt.items()) if isinstance(srt, dict) else srt)
             n = min(int(spec.get("limit") or limit), limit)
             rows = list(cursor.limit(n))
         elif op == "aggregate":
-            rows = list(collection.aggregate(spec["pipeline"]))[:limit]
+            rows = list(collection.aggregate(spec["pipeline"], maxTimeMS=ms))[:limit]
         elif op == "count":
-            count = collection.count_documents(spec.get("filter", {}))
+            count = collection.count_documents(spec.get("filter", {}), maxTimeMS=ms)
             return {"columns": ["count"], "rows": [{"count": count}], "rowcount": 1, "truncated": False}
         else:
             raise ValueError(f"Unsupported Mongo operation: {op}")

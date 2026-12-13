@@ -741,8 +741,18 @@ def _render_context(state: AgentState) -> str:
                      "their own. Answer it plainly, then remind them what you still need "
                      "from them to finish their earlier request.]")
 
+    _labels = [((e.get("plan") or {}).get("part_label") or "")
+               for e in state.get("executed_queries") or []]
+    if sum(1 for l in _labels if l) > 1:
+        parts.append("[The question asked for several different results, so the data was "
+                     "looked up in parts. Answer every part, each under its own short "
+                     "heading, in the order given.]")
     for e in state.get("executed_queries") or []:
         result = e.get("result", {})
+        label = (e.get("plan") or {}).get("part_label") or ""
+        for_part = f" for the part \"{label}\"" if label else ""
+        if label:
+            parts.append(f"[Part: {label}]")
         if result.get("rows"):
             # Feed EVERY row to the LLM, not a sample. If the executor had
             # to truncate (cap=10000), the row count reflects that;
@@ -752,7 +762,7 @@ def _render_context(state: AgentState) -> str:
             # Query ran fine but matched nothing. Tell the LLM plainly so
             # it says "no records match" instead of talking about the query.
             parts.append(
-                "[The lookup ran successfully and found no matching "
+                f"[The lookup{for_part} ran successfully and found no matching "
                 "records. Tell the user there are none — do not mention "
                 "any query or how the lookup was done.]"
             )
@@ -761,7 +771,7 @@ def _render_context(state: AgentState) -> str:
             # executor phrases these in human terms) so it can explain
             # what went wrong WITHOUT exposing SQL.
             parts.append(
-                f"[The lookup could not be completed: {result.get('error')} "
+                f"[The lookup{for_part} could not be completed: {result.get('error')} "
                 f"Explain this to the user in plain language; do not show "
                 f"any query.]"
             )

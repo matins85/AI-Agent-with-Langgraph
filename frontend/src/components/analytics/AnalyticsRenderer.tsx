@@ -20,6 +20,9 @@ interface Attachment extends Partial<ChartSpec> {
   x?: string
   y?: string[]
   data?: any[]
+  /** Set when a question was answered in parts: the part's label and position. */
+  title?: string
+  part?: number
 }
 
 interface Props {
@@ -34,7 +37,9 @@ export function AnalyticsRenderer({ attachments }: Props) {
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
       {[...attachments]
-        .sort((a, b) => Number(a.kind === 'table') - Number(b.kind === 'table'))
+        // Parts in order; within a part, the chart above its table.
+        .sort((a, b) => (a.part ?? 0) - (b.part ?? 0)
+          || Number(a.kind === 'table') - Number(b.kind === 'table'))
         .map((att, i) => <AttachmentCard key={i} attachment={att} />)}
     </div>
   )
@@ -62,7 +67,7 @@ function TableCard({ attachment }: { attachment: Attachment }) {
     const url = URL.createObjectURL(blob)
     const a = document.createElement('a')
     a.href = url
-    a.download = 'data.csv'
+    a.download = `${(attachment.title || 'data').replace(/[^\w-]+/g, '_').slice(0, 60)}.csv`
     a.click()
     URL.revokeObjectURL(url)
   }
@@ -88,7 +93,14 @@ function TableCard({ attachment }: { attachment: Attachment }) {
         fontSize: 12,
         color: 'var(--text-secondary)',
       }}>
-        <span>{rows.length} row{rows.length === 1 ? '' : 's'}</span>
+        <span>
+          {attachment.title && (
+            <strong style={{ fontWeight: 600, color: 'var(--text-primary)', marginRight: 8 }}>
+              {attachment.title}
+            </strong>
+          )}
+          {rows.length} row{rows.length === 1 ? '' : 's'}
+        </span>
         <Button size="small" type="text" icon={<DownloadOutlined />} onClick={download}>CSV</Button>
       </div>
       <AntdTable

@@ -4,9 +4,12 @@ import warnings
 from typing import Tuple, Any, Dict, List, Optional
 from urllib.parse import quote_plus
 
+import logging
 from sqlalchemy import create_engine, text, inspect
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import SAWarning, SQLAlchemyError
+
+logger = logging.getLogger(__name__)
 
 from datasources.models import DataSource, DataSourceType
 from .base import BaseConnector
@@ -216,11 +219,13 @@ class SQLConnector(BaseConnector):
         query: str,
         parameters: Optional[Dict[str, Any]] = None,
         limit: int = 1000,
+        read_only: bool = False,
     ) -> Dict[str, Any]:
         # begin() commits when the block finishes (and rolls back on error).
         # With connect() an approved INSERT/UPDATE/DELETE was silently
         # rolled back when the connection closed, so changes never stuck.
         with self.engine.begin() as conn:
+            self._guard(conn, read_only)
             result = conn.execute(text(query), parameters or {})
             if result.returns_rows:
                 cols = list(result.keys())
@@ -232,6 +237,30 @@ class SQLConnector(BaseConnector):
                     "truncated": len(rows) == limit,
                 }
             return {"columns": [], "rows": [], "rowcount": result.rowcount, "truncated": False}
+
+    def _guard(self, conn, read_only: bool) -> None:
+        """Per-query safety, set at the start of the transaction:
+        a time limit (a runaway query can't hang the answer), and for reads
+        a read-only transaction (a model-written "read" can never change
+        data, whatever it contains)."""
+        from django.conf import settings as _settings
+        ms = int(float(getattr(_settings, "AGENT_QUERY_TIMEOUT_S", 60)) * 1000)
+        kind = self.datasource.type
+        try:
+            if kind == DataSourceType.POSTGRES:
+                if read_only:
+                    conn.execute(text("SET TRANSACTION READ ONLY"))
+                conn.execute(text(f"SET LOCAL statement_timeout = {ms}"))
+            elif kind == DataSourceType.MYSQL:
+                conn.execute(text(f"SET SESSION max_execution_time = {ms}"))
+                if read_only:
+                    conn.execute(text("SET TRANSACTION READ ONLY"))
+            elif kind == DataSourceType.SQLITE and read_only:
+                conn.execute(text("PRAGMA query_only = ON"))
+        except Exception:
+            # A database that doesn't support one of these still runs the
+            # query; the single-statement check in execute_sql still applies.
+            logger.debug("query guard not applied", exc_info=True)
 
     # ------------------------------------------------------------------
     # Helpers

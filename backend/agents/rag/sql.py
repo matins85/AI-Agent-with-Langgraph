@@ -14,7 +14,7 @@ and a read-only transaction when the mode is retrieval.
 from __future__ import annotations
 import json
 import logging
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Tuple
 
 from django.conf import settings
 
@@ -263,6 +263,8 @@ def generate_sql(
         p = _build_sql_prompt(question, datasource, _render_schema_context(tbls, compact=compact),
                               mode, exhaustive, examples[:n_examples])
         p += "\n" + (confirmed + "\n" if confirmed else "") + _VALUE_RULES
+        if mode == "read":
+            p += _parts_rule()
         if understanding:
             p += "\n" + understanding
         if concepts:
@@ -408,9 +410,23 @@ def generate_sql(
                          "operation (find / count / aggregate).",
                 "raw": sql[:500]}
 
+    parts = []
+    if mode == "read" and not sql.lstrip().upper().startswith(("CLARIFY", "NO_QUERY_NEEDED")):
+        for p in _extract_parts(raw)[:_max_parts()]:
+            op = _classify_operation(p["sql"])
+            if op == "select":          # several parts are only ever reads
+                parts.append({**p, "operation": op})
+        if len(parts) > 1:
+            for i, p in enumerate(parts, 1):
+                _tn(f"part {i}/{len(parts)} ({p['label'] or 'unlabelled'}): "
+                    f"{' '.join(p['sql'].split())[:600]}")
+        else:
+            parts = []
+
     return {
         "success": True,
-        "sql": sql,
+        "sql": parts[0]["sql"] if parts else sql,
+        "parts": parts,
         "datasource_id": str(datasource.id),
         "datasource_name": datasource.name,
         "operation": operation,
@@ -488,7 +504,17 @@ def execute_sql(
                 finally:
                     trans.rollback()
 
-        result = connector.execute(sql, parameters, limit=limit)
+        if op == "select" and _statement_count(sql) > 1:
+            # A "read" made of several statements could hide a change after
+            # the first one. Refuse; the retry writes it as one query.
+            return {"success": False, "operation": op, "sql": sql,
+                    "error": "The query contained more than one statement. Only one "
+                             "single read query is allowed - write it as one statement."}
+        from datasources.connectors.sql import SQLConnector as _SQLConn
+        if isinstance(connector, _SQLConn):
+            result = connector.execute(sql, parameters, limit=limit, read_only=(op == "select"))
+        else:
+            result = connector.execute(sql, parameters, limit=limit)
         result.update(success=True, operation=op)
         try:
             from agents.trace import note as _tn
@@ -519,25 +545,241 @@ def execute_sql(
                 "sql": sql,
                 "operation": op,
                 "missing_column": missing_col,
+                "column_help": missing_column_help(datasource_id, sql, msg),
             }
         logger.exception("SQL execution failed")
-        return {"success": False, "error": msg[:500], "operation": op}
+        return {"success": False, "error": _clean_db_error(msg)[:500], "operation": op,
+                "sql": sql, "help": query_error_help(datasource_id, sql, msg, ds.get_type_display())}
     finally:
         connector.close()
 
 
 # Postgres phrases "column \"<name>\" does not exist" in its error. We
 # pull the name out so the retrieve node can regenerate SQL without it.
-_MISSING_COL_RE = _re.compile(
-    r'column\s+"?([A-Za-z_][\w$]*)"?\s+does not exist', _re.IGNORECASE,
-)
+# "Column doesn't exist" as each database words it (database error formats,
+# not user words). Each gives (table prefix or "", column name).
+_COL_NAME = r'["`\[]?(?:([\w$]+)["`\]]?\.)?["`\[]?([A-Za-z_][\w$]*)["`\]]?'
+_MISSING_COL_RES = [
+    _re.compile(r'column\s+' + _COL_NAME + r'\s+does not exist', _re.IGNORECASE),      # Postgres
+    _re.compile(r"Unknown column '" + _COL_NAME + r"'", _re.IGNORECASE),                # MySQL
+    _re.compile(r'no such column:\s*' + _COL_NAME, _re.IGNORECASE),                     # SQLite
+    _re.compile(r"Invalid column name '" + _COL_NAME + r"'", _re.IGNORECASE),           # SQL Server
+]
+_MISSING_COL_RE = _MISSING_COL_RES[0]   # kept for older callers
+
+
+def _statement_count(sql: str) -> int:
+    """Number of statements in a SQL text: semicolons outside quotes and
+    comments, ignoring one at the very end."""
+    if (sql or "").lstrip().startswith("{"):
+        return 1                                    # a MongoDB operation
+    count, i, n, quote = 1, 0, len(sql), None
+    while i < n:
+        ch = sql[i]
+        if quote:
+            if ch == quote:
+                quote = None
+        elif ch in ("'", '"', "`"):
+            quote = ch
+        elif sql.startswith("--", i):
+            j = sql.find("\n", i)
+            i = n if j < 0 else j
+            continue
+        elif sql.startswith("/*", i):
+            j = sql.find("*/", i + 2)
+            i = n if j < 0 else j + 2
+            continue
+        elif ch == ";" and sql[i + 1:].strip(" \t\r\n;"):
+            count += 1
+        i += 1
+    return count
 
 
 def _extract_missing_column(error_text: str) -> Optional[str]:
     if not error_text:
         return None
-    m = _MISSING_COL_RE.search(error_text)
-    return m.group(1) if m else None
+    m = _missing_col_match(error_text)
+    return m.group(2) if m else None
+
+
+def _missing_col_match(error_text: str):
+    for rx in _MISSING_COL_RES:
+        m = rx.search(error_text or "")
+        if m:
+            return m
+    return None
+
+
+def _missing_column_prefix(error_text: str) -> str:
+    m = _missing_col_match(error_text)
+    return (m.group(1) or "") if m else ""
+
+
+def _tables_in_sql(sql: str) -> Dict[str, str]:
+    """{alias or name -> table name} for every table after FROM / JOIN."""
+    out: Dict[str, str] = {}
+    pat = (r'\b(?:FROM|JOIN)\s+((?:"?[\w$]+"?\.)?"?[\w$]+"?)'
+           r'(?:\s+(?:AS\s+)?"?([A-Za-z_][\w$]*)"?)?')
+    stop = {"on", "where", "join", "left", "right", "inner", "outer", "full", "cross",
+            "group", "order", "limit", "union", "using", "natural", "lateral", "having"}
+    for m in _re.finditer(pat, sql or "", flags=_re.IGNORECASE):
+        table = m.group(1).split(".")[-1].strip('"')
+        out[table.lower()] = table
+        alias = m.group(2)
+        if alias and alias.lower() not in stop:
+            out[alias.lower()] = table
+    return out
+
+
+def _clean_db_error(msg: str) -> str:
+    """The database's own message, without the query text and library
+    boilerplate the driver appends."""
+    msg = _re.sub(r"\[SQL:.*", "", msg or "", flags=_re.DOTALL)
+    msg = _re.sub(r"\(Background on this error.*", "", msg, flags=_re.DOTALL)
+    msg = _re.sub(r"^\(\S+\)\s*", "", msg.strip())
+    return msg.strip()
+
+
+def _schema_columns(datasource_id, table_names) -> Dict[str, List[Tuple[str, str]]]:
+    from datasources.models import SchemaColumn
+    out: Dict[str, List[Tuple[str, str]]] = {}
+    for t, c, dtype in SchemaColumn.objects.filter(
+            table__datasource_id=datasource_id,
+            table__table_name__in=list(table_names)).values_list(
+            "table__table_name", "name", "data_type"):
+        out.setdefault(t, []).append((c, dtype))
+    return out
+
+
+def query_error_help(datasource_id, sql: str, error_text: str, db_kind: str = "") -> str:
+    """Plain guidance for fixing a failed query, built from the database's
+    error and the saved schema (real table names, real column names and
+    types, verified links). Recognises the error formats of Postgres,
+    MySQL, SQLite and SQL Server. Empty when nothing specific applies."""
+    err = error_text or ""
+    low = err.lower()
+    tips: List[str] = []
+    try:
+        from datasources.models import SchemaTable
+        in_query = _tables_in_sql(sql)
+        query_tables = sorted(set(in_query.values()))
+
+        if _missing_col_match(err):
+            tips.append(missing_column_help(datasource_id, sql, err))
+
+        m = (_re.search(r'relation "([^"]+)" does not exist', err)
+             or _re.search(r"Table '([^']+)' doesn't exist", err)
+             or _re.search(r"no such table:\s*(\S+)", err)
+             or _re.search(r"Invalid object name '([^']+)'", err))
+        if m:
+            import difflib
+            wanted = m.group(1).split(".")[-1].strip('"`[]')
+            real = [(t.schema_name, t.table_name) for t in
+                    SchemaTable.objects.filter(datasource_id=datasource_id).only("schema_name", "table_name")]
+            names = [f"{sc}.{tn}" if sc else tn for sc, tn in real]
+            close = difflib.get_close_matches(wanted.lower(), [tn.lower() for _, tn in real], n=3, cutoff=0.5)
+            close_full = [n for n in names if n.split(".")[-1].lower() in close]
+            tips.append(f'There is no table "{m.group(1)}". '
+                        + (f"Closest real tables: {', '.join(close_full)}. " if close_full else "")
+                        + "Always write the full name exactly as listed in the schema"
+                        + (f" (real tables include: {', '.join(names[:30])})." if not close_full else "."))
+
+        m = (_re.search(r'column reference "([^"]+)" is ambiguous', err)
+             or _re.search(r"Column '([^']+)' in [\w ]+ is ambiguous", err)
+             or _re.search(r"ambiguous column name:\s*(\S+)", err)
+             or _re.search(r"Ambiguous column name '([^']+)'", err))
+        if m:
+            col = m.group(1).split(".")[-1]
+            cols = _schema_columns(datasource_id, query_tables)
+            having = [t for t, cs in cols.items() if any(c.lower() == col.lower() for c, _ in cs)]
+            aliases = {t: a for a, t in in_query.items() if a != t.lower()}
+            where = ", ".join(f"{t} (written {aliases.get(t, t)}.{col})" for t in having) or "several tables"
+            tips.append(f'"{col}" exists on more than one table in the query: {where}. '
+                        "Write it with the table's alias every time it appears.")
+
+        type_error = any(k in low for k in (
+            "operator does not exist", "invalid input syntax", "out of range",
+            "incorrect", "conversion failed", "datatype mismatch", "cannot be matched",
+            "could not convert", "invalid input value"))
+        if type_error:
+            cols = _schema_columns(datasource_id, query_tables)
+            used = [f"{t}.{c} is {dtype}" for t, cs in cols.items() for c, dtype in cs
+                    if _re.search(r"\b" + _re.escape(c) + r"\b", sql or "", _re.IGNORECASE)]
+            tips.append("A value was compared with or converted to the wrong type. "
+                        + (f"Types of the columns this query uses: {'; '.join(used[:25])}. " if used else "")
+                        + "Compare text columns with quoted text and number columns with numbers; "
+                        "write dates as 'YYYY-MM-DD'.")
+            m = _re.search(r'invalid input syntax for type (\w+):\s*"([^"]*)"', err)
+            if m:
+                tips.append(f'The value "{m.group(2)}" is not a valid {m.group(1)}. If it is a name '
+                            "or label while the column holds ids, join through the link to the "
+                            "table that holds the name and filter there. If stored values are "
+                            "written with formatting or words, convert only the values that are "
+                            "plain numbers, or treat the column as text.")
+                links = []
+                for t in SchemaTable.objects.filter(datasource_id=datasource_id,
+                                                    table_name__in=query_tables):
+                    for l in (t.intelligence or {}).get("relationships") or []:
+                        links.append(f"{t.table_name}.{l.get('column')} -> {l.get('to_table')}.{l.get('to_column')}")
+                if links:
+                    tips.append("Links you can join through: " + ", ".join(links[:12]) + ".")
+
+        if "group by" in low or "aggregate function" in low or "not allowed in where" in low:
+            tips.append("Every selected column that is not inside COUNT/SUM/AVG/MIN/MAX must be "
+                        "listed in GROUP BY. Conditions on totals or counts go in HAVING, not WHERE.")
+        if "division by zero" in low or "divide by zero" in low:
+            tips.append("Guard every division: divide by NULLIF(<divisor>, 0).")
+        if any(k in low for k in ("statement timeout", "max_execution_time", "exceeded time limit",
+                                  "maximum statement execution time", "query_canceled",
+                                  "canceling statement")):
+            tips.append("The query took too long. Join tables only on their link columns, filter "
+                        "as early as possible, and return totals instead of every row when the "
+                        "question asks for totals.")
+        if "read-only" in low or "read only" in low or "more than one statement" in low:
+            tips.append("Only one single reading query is allowed here.")
+        if _re.search(r"\bfunction\s+\S+\(.*\)\s+does not exist|no such function|"
+                      r"FUNCTION \S+ does not exist|is not a recognized built-in function", err,
+                      _re.IGNORECASE) or "syntax error" in low or "syntax to use" in low:
+            tips.append(f"This database is {db_kind or 'the one named in the schema'}: use only "
+                        "its own functions and syntax.")
+    except Exception:
+        logger.debug("query error help failed", exc_info=True)
+    return " ".join(t for t in tips if t)
+
+
+def missing_column_help(datasource_id, sql: str, error_text: str) -> str:
+    """When a query used a column that doesn't exist: the real columns of
+    the table it was looked for in, and which tables DO have a column of
+    that name — from the saved schema, so the retry can fix it instead of
+    guessing again."""
+    col = _extract_missing_column(error_text)
+    if not col:
+        return ""
+    try:
+        from datasources.models import SchemaColumn
+        prefix = _missing_column_prefix(error_text)
+        tables = _tables_in_sql(sql)
+        table = tables.get(prefix.lower()) if prefix else None
+        lines = []
+        if table:
+            real = list(SchemaColumn.objects.filter(
+                table__datasource_id=datasource_id, table__table_name__iexact=table)
+                .values_list("name", flat=True)[:80])
+            if real:
+                lines.append(f'The table {table} has no column "{col}". Its real columns are: '
+                             + ", ".join(real) + ".")
+        having = sorted(set(SchemaColumn.objects.filter(
+            table__datasource_id=datasource_id, name__iexact=col)
+            .values_list("table__table_name", flat=True)))[:8]
+        if having:
+            lines.append(f'A column named "{col}" exists on: {", ".join(having)} '
+                         "- join to that table if that is the value you need.")
+        else:
+            lines.append(f'No table in this data has a column named "{col}": use the real '
+                         "column that holds that information, or leave that condition out.")
+        return " ".join(lines)
+    except Exception:
+        return ""
 
 
 # ======================================================================
@@ -1115,6 +1357,40 @@ def _points_elsewhere(clar: Dict[str, Any]) -> Optional[str]:
     if col.is_foreign_key and col.foreign_key_ref:
         return ".".join(col.foreign_key_ref.split(".")[:-1]) or None
     return None
+
+
+def _max_parts() -> int:
+    return max(1, int(getattr(settings, "AGENT_MAX_QUERY_PARTS", 4)))
+
+
+def _parts_rule() -> str:
+    n = _max_parts()
+    if n < 2:
+        return ""
+    return f"""
+Questions that ask for several different results:
+- When the question asks for several DIFFERENT results that do not fit in one
+  result table (for example details per record AND totals across them, or
+  measures at different levels or groupings), write up to {n} separate
+  read-only queries instead of forcing them into one. Put each in its own
+  code fence, and on the line right above each fence write:
+  PART: <what this query answers, in plain words, no table or column names>
+- When one result table can answer everything, write ONE query and no PART lines.
+- Each query must stand on its own (it cannot use another query's results).
+"""
+
+
+def _extract_parts(text: str) -> List[Dict[str, str]]:
+    """Every fenced query in the reply, with the PART label written above
+    it (empty when the model wrote a single query without labels)."""
+    import re as _re
+    out, last_end = [], 0
+    for m in _re.finditer(r"```(?:[a-zA-Z]+)?\s*(.+?)```", text or "", flags=_re.DOTALL):
+        before = text[last_end:m.start()]
+        labels = _re.findall(r"^\s*PART\s*:\s*(.+?)\s*$", before, flags=_re.MULTILINE | _re.IGNORECASE)
+        out.append({"label": labels[-1] if labels else "", "sql": m.group(1).strip().rstrip(";")})
+        last_end = m.end()
+    return out
 
 
 def _parse_clarify(text: str, table_ids: List[int]) -> Optional[Dict[str, Any]]:

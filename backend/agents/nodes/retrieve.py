@@ -17,20 +17,26 @@ def _settle_sources(executed: list, question: str):
     """When a query ran on more than one candidate source (they were too
     close to call), keep the one that actually has the data. If several
     return different data, ask the user which source they mean."""
-    if len({str((e["plan"] or {}).get("datasource_id")) for e in executed}) <= 1:
+    by_source: dict = {}
+    for e in executed:                     # a source may have run several parts
+        by_source.setdefault(str((e["plan"] or {}).get("datasource_id")), []).append(e)
+    if len(by_source) <= 1:
         return executed, None
-    with_rows = [e for e in executed if (e["result"] or {}).get("rows")]
+    groups = list(by_source.values())
+    with_rows = [g for g in groups if any((e["result"] or {}).get("rows") for e in g)]
     if len(with_rows) == 1:
-        return with_rows, None
+        return with_rows[0], None
     if not with_rows:
-        best = min(executed, key=lambda e: (e["plan"] or {}).get("source_rank", 0))
-        return [best], None
-    first = with_rows[0]["result"].get("rows")
-    if all(e["result"].get("rows") == first for e in with_rows[1:]):
-        return [with_rows[0]], None
+        best = min(groups, key=lambda g: (g[0]["plan"] or {}).get("source_rank", 0))
+        return best, None
+    def _all_rows(g):
+        return [(e["result"] or {}).get("rows") for e in g]
+    first = _all_rows(with_rows[0])
+    if all(_all_rows(g) == first for g in with_rows[1:]):
+        return with_rows[0], None
     names = {}
-    for e in with_rows:
-        p = e["plan"] or {}
+    for g in with_rows:
+        p = g[0]["plan"] or {}
         names[p.get("datasource_name") or str(p.get("datasource_id"))] = str(p.get("datasource_id"))
     return [], {"kind": "source", "term": None, "options": list(names.keys()),
                 "source_ids": names, "column_id": None, "label": ""}
@@ -49,11 +55,15 @@ def _run_sql_with_recovery(
        upload table that predates our row-id feature). We regenerate
        with a hint telling the LLM to avoid that column.
     """
+    if item.get("part_label"):
+        # One part of a split question: any rewrite is for this part only.
+        question = f"{question}\n(Answer only this part, in one query: {item['part_label']})"
     import time as _t
     _t0 = _t.monotonic()
     result = execute_sql(item["datasource_id"], item["sql"], limit=10000)
     from agents.trace import note as _tn
-    _tn(f"ran on {item.get('datasource_name')}: "
+    _tn(f"ran on {item.get('datasource_name')}"
+        + (f" [part: {item['part_label']}]" if item.get("part_label") else "") + ": "
         + (f"{result.get('rowcount')} rows" if result.get("success") else f"ERROR {str(result.get('error'))[:120]}"))
     print(f"[timing]   run query            {int((_t.monotonic()-_t0)*1000):>6d} ms "
           f"({result.get('rowcount')} rows)", flush=True)
@@ -84,11 +94,14 @@ def _run_sql_with_recovery(
         # the offending column. The LLM sees the hint as part of the
         # user's question and plans around it.
         bad_col = result["missing_column"]
+        help_text = result.get("column_help") or (
+            f"The column '{bad_col}' does not exist on that table.")
+        from agents.trace import note as _tn2
+        _tn2(f"query used a missing column '{bad_col}' - retrying with the real columns")
         hinted = (
             f"{question}\n\n"
-            f"(Do NOT use the column '{bad_col}' in your query — it does "
-            f"not exist on this table. Use a different column for ordering "
-            f"or filtering if needed, or omit that clause entirely.)"
+            f"(Your previous query failed: {help_text} Do not use '{bad_col}' "
+            f"where it doesn't exist.)"
         )
         fresh = _gen(s, 
             hinted,
@@ -112,6 +125,10 @@ def _run_sql_with_recovery(
     if not result.get("success"):
         feedback = (f"Query:\n{item['sql']}\nDatabase error: "
                     f"{str(result.get('error') or '')[:400]}")
+        if result.get("help"):
+            feedback += f"\nHow to fix it: {result['help']}"
+            from agents.trace import note as _tn3
+            _tn3(f"query failed ({str(result.get('error'))[:100]}) - retrying with: {result['help'][:200]}")
     elif (result.get("rowcount") or 0) == 0:
         feedback = (f"Query:\n{item['sql']}\nIt ran but returned 0 rows. "
                     "A filter value probably doesn't match how the data is "
@@ -182,21 +199,29 @@ def retrieve(state: Dict[str, Any]) -> Dict[str, Any]:
                         if again.get("success"):
                             ctx["items"][idx] = item = again
                     if item.get("success") and item.get("operation") == "select":
-                        # High safety ceiling. The LLM that wrote the SQL
-                        # decides whether to use LIMIT based on the user's
-                        # question; we only cap at a level that protects
-                        # against runaway memory, not at one that artificially
-                        # chops legitimate list results.
-                        result = _run_sql_with_recovery(item, question, s)
-                        if result.get("needs_clarification"):
-                            clarification = result["clarification"]
-                            continue
-                        emit_tool_call(s, "sql_execute",
-                                       {"datasource": item.get("datasource_name"),
-                                        "sql": item["sql"]},
-                                       {"rowcount": result.get("rowcount"),
-                                        "truncated": result.get("truncated")})
-                        executed.append({"plan": item, "result": result})
+                        # A question asking for several different results can
+                        # come back as several labelled queries: run each.
+                        parts = item.get("parts") or []
+                        runs = [item] if len(parts) < 2 else [
+                            {**item, "sql": p["sql"], "operation": p["operation"],
+                             "part_label": p.get("label") or "", "part_index": i, "parts": []}
+                            for i, p in enumerate(parts)]
+                        for run_item in runs:
+                            # High safety ceiling. The LLM that wrote the SQL
+                            # decides whether to use LIMIT based on the user's
+                            # question; we only cap at a level that protects
+                            # against runaway memory, not at one that artificially
+                            # chops legitimate list results.
+                            result = _run_sql_with_recovery(run_item, question, s)
+                            if result.get("needs_clarification"):
+                                clarification = result["clarification"]
+                                continue
+                            emit_tool_call(s, "sql_execute",
+                                           {"datasource": item.get("datasource_name"),
+                                            "sql": run_item["sql"]},
+                                           {"rowcount": result.get("rowcount"),
+                                            "truncated": result.get("truncated")})
+                            executed.append({"plan": run_item, "result": result})
 
         executed, source_question = _settle_sources(executed, question)
         if source_question and not clarification:

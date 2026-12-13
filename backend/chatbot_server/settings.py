@@ -481,3 +481,9 @@ AGENT_REMEMBER_MEANINGS = os.environ.get("AGENT_REMEMBER_MEANINGS", "0") == "1"
 # Longest the answer waits for the chart-design model before using the
 # simple chart (a chart is an extra; the answer must not wait for it).
 AGENT_CHART_TIMEOUT_S = float(os.environ.get("AGENT_CHART_TIMEOUT_S", "30"))
+# A question that asks for several different results may be answered with
+# up to this many separate queries (written in ONE request to the model).
+AGENT_MAX_QUERY_PARTS = int(os.environ.get("AGENT_MAX_QUERY_PARTS", "10"))
+# Longest a single data query may run before the database stops it
+# (a badly written query can't hang the answer).
+AGENT_QUERY_TIMEOUT_S = float(os.environ.get("AGENT_QUERY_TIMEOUT_S", "60"))

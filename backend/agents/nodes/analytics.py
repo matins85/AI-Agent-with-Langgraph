@@ -97,10 +97,19 @@ def analytics_execute(state: Dict[str, Any]) -> Dict[str, Any]:
             table_rows = rows if not shape_cols else [
                 {k: ("[shape]" if k in shape_cols and v not in (None, "") else v) for k, v in r.items()}
                 for r in rows]
-            attachments.append({"kind": "table", "columns": cols, "rows": table_rows})
-            spec = _design_chart(question, visual.get("kind", ""), cols, rows)
+            # A split question: each part's table and chart carry its label
+            # and position, so they are shown together and in order.
+            plan_e = e.get("plan") or {}
+            label = plan_e.get("part_label") or ""
+            group = {"part": plan_e.get("part_index", 0)} if label else {}
+            attachments.append({"kind": "table", "columns": cols, "rows": table_rows,
+                                **({"title": label} if label else {}), **group})
+            spec = _design_chart(f"{question} — {label}" if label else question,
+                                 visual.get("kind", ""), cols, rows)
             if spec:
-                attachments.append(spec)
+                if label and not spec.get("title"):
+                    spec["title"] = label
+                attachments.append({**spec, **group})
         return {"attachments": attachments}
 
     return run_node("analytics_execute", "Building charts and summaries", _work, state)
