@@ -169,7 +169,30 @@ class SQLConnector(BaseConnector):
                 tables.append({"schema": schema or "", "name": name})
             for name in inspector.get_view_names(schema=schema):
                 tables.append({"schema": schema or "", "name": name})
+        # Tables and views an add-on installed for its own use (PostGIS's
+        # spatial_ref_sys, geometry_columns...) are not the user's data.
+        # PostgreSQL records which objects belong to an extension, so they
+        # are found by that record, not by name. They stay in the database
+        # and keep working; the agent just doesn't pick from them.
+        # extra_options {"include_extension_tables": true} keeps them.
+        if (self.datasource.type == DataSourceType.POSTGRES
+                and not (self.datasource.extra_options or {}).get("include_extension_tables")):
+            owned = self._extension_tables()
+            tables = [t for t in tables if (t["schema"], t["name"]) not in owned]
         return tables
+
+    def _extension_tables(self) -> set:
+        try:
+            with self.engine.connect() as conn:
+                rows = conn.execute(text(
+                    "SELECT n.nspname, c.relname FROM pg_depend d "
+                    "JOIN pg_class c ON c.oid = d.objid "
+                    "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                    "WHERE d.classid = 'pg_class'::regclass AND d.deptype = 'e'")).fetchall()
+            return {(r[0], r[1]) for r in rows}
+        except SQLAlchemyError as exc:
+            logger.debug("Could not read extension-owned tables: %s", exc)
+            return set()
 
     def _user_schemas(self, inspector) -> List[Optional[str]]:
         all_schemas = inspector.get_schema_names()

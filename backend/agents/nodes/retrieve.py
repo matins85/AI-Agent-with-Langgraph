@@ -124,7 +124,7 @@ def _run_sql_with_recovery(
     feedback = ""
     if not result.get("success"):
         feedback = (f"Query:\n{item['sql']}\nDatabase error: "
-                    f"{str(result.get('error') or '')[:400]}")
+                    f"{str(result.get('error') or '')[:800]}")
         if result.get("help"):
             feedback += f"\nHow to fix it: {result['help']}"
             from agents.trace import note as _tn3

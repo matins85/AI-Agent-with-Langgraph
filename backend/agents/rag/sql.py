@@ -547,8 +547,12 @@ def execute_sql(
                 "missing_column": missing_col,
                 "column_help": missing_column_help(datasource_id, sql, msg),
             }
-        logger.exception("SQL execution failed")
-        return {"success": False, "error": _clean_db_error(msg)[:500], "operation": op,
+        clean = _clean_db_error(msg)
+        # Expected during normal work: the agent retries with the reason.
+        # One readable line in the log, not a traceback.
+        logger.warning("Query failed on %s (the agent will retry with the reason): %s",
+                       getattr(ds, "name", datasource_id), " ".join(clean.split())[:300])
+        return {"success": False, "error": clean[:800], "operation": op,
                 "sql": sql, "help": query_error_help(datasource_id, sql, msg, ds.get_type_display())}
     finally:
         connector.close()
@@ -656,7 +660,9 @@ def query_error_help(datasource_id, sql: str, error_text: str, db_kind: str = ""
     error and the saved schema (real table names, real column names and
     types, verified links). Recognises the error formats of Postgres,
     MySQL, SQLite and SQL Server. Empty when nothing specific applies."""
-    err = error_text or ""
+    # Only the database's own message: the driver appends the query text,
+    # and words inside the query (e.g. "GROUP BY") must not trigger advice.
+    err = _clean_db_error(error_text or "")
     low = err.lower()
     tips: List[str] = []
     try:
@@ -723,6 +729,22 @@ def query_error_help(datasource_id, sql: str, error_text: str, db_kind: str = ""
                         links.append(f"{t.table_name}.{l.get('column')} -> {l.get('to_table')}.{l.get('to_column')}")
                 if links:
                     tips.append("Links you can join through: " + ", ".join(links[:12]) + ".")
+
+        m = (_re.search(r"function\s+([\w.]+)\(([^)]*)\)\s+does not exist", err, _re.IGNORECASE)
+             or _re.search(r"operator does not exist:\s*(.+?)$", err, _re.IGNORECASE | _re.MULTILINE))
+        if m and m.group(m.lastindex).strip():
+            what = (f"{m.group(1)}() was given values of type ({m.group(2)})" if m.lastindex == 2
+                    else f"the operator {m.group(1).strip()} was used with types it doesn't accept")
+            cols = _schema_columns(datasource_id, query_tables)
+            used = [f"{t}.{c} is {dtype}" for t, cs in cols.items() for c, dtype in cs
+                    if _re.search(r"\b" + _re.escape(c) + r"\b", sql or "", _re.IGNORECASE)]
+            tips.append(f"In this database {what}, and it has no version for those types. "
+                        "Convert the value to a type it does accept with CAST(<value> AS <type>) "
+                        "before applying it."
+                        + (f" Types of the columns this query uses: {'; '.join(used[:25])}." if used else ""))
+        hint = _re.search(r"^HINT:\s*(.+)$", err, _re.MULTILINE)
+        if hint:
+            tips.append(f"The database's own hint: {hint.group(1).strip()}")
 
         if "group by" in low or "aggregate function" in low or "not allowed in where" in low:
             tips.append("Every selected column that is not inside COUNT/SUM/AVG/MIN/MAX must be "
