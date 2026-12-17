@@ -167,7 +167,7 @@ CORS_ALLOWED_ORIGINS = _env_list("UI_SERVER", ["http://localhost:5173", "http://
 CORS_EXPOSE_HEADERS = ["Content-Type", "X-Request-Id"]
 
 from corsheaders.defaults import default_headers  # noqa: E402
-CORS_ALLOW_HEADERS = list(default_headers) + ["x-device-id", "x-session-id"]
+CORS_ALLOW_HEADERS = list(default_headers) + ["x-device-id", "x-session-id", "x-chunk-sha256"]  # x-chunk-sha256: dump upload pieces
 
 CSRF_TRUSTED_ORIGINS = _env_list("CSRF_TRUSTED_ORIGINS", [
     "http://localhost:5173",
@@ -448,8 +448,8 @@ AGENT_SOURCE_NAME_BONUS = float(os.environ.get("AGENT_SOURCE_NAME_BONUS", "0.3")
 AGENT_SOURCE_FOLLOWUP_BONUS = float(os.environ.get("AGENT_SOURCE_FOLLOWUP_BONUS", "0.05"))
 # Prompt size caps (tokens). Keep under your provider's per-minute limit
 # (Groq on_demand gpt-oss-120b: 8,000 TPM). Raise these on a bigger plan.
-AGENT_SQL_PROMPT_MAX_TOKENS = int(os.environ.get("AGENT_SQL_PROMPT_MAX_TOKENS", "5000"))
-AGENT_ANSWER_PROMPT_MAX_TOKENS = int(os.environ.get("AGENT_ANSWER_PROMPT_MAX_TOKENS", "5000"))
+AGENT_SQL_PROMPT_MAX_TOKENS = int(os.environ.get("AGENT_SQL_PROMPT_MAX_TOKENS", "20000")) # 5000
+AGENT_ANSWER_PROMPT_MAX_TOKENS = int(os.environ.get("AGENT_ANSWER_PROMPT_MAX_TOKENS", "20000")) # 5000
 # When two data sources are equally likely, query both and keep the one with
 # data. Doubles query-writing tokens for those questions; turn off on small plans.
 AGENT_SOURCE_COMPARE = os.environ.get("AGENT_SOURCE_COMPARE", "1") == "1"
@@ -487,3 +487,37 @@ AGENT_MAX_QUERY_PARTS = int(os.environ.get("AGENT_MAX_QUERY_PARTS", "10"))
 # Longest a single data query may run before the database stops it
 # (a badly written query can't hang the answer).
 AGENT_QUERY_TIMEOUT_S = float(os.environ.get("AGENT_QUERY_TIMEOUT_S", "60"))
+
+# ------------------------------------------------------------------
+# Database dump uploads (restored into isolated databases)
+# ------------------------------------------------------------------
+# Where uploaded dumps (and restored SQLite files) are kept. Must be on a
+# volume shared by the web container and the restore worker.
+DUMP_STORAGE_DIR = os.environ.get("DUMP_STORAGE_DIR", str(MEDIA_ROOT / "dumps"))
+DUMP_MAX_BYTES = int(float(os.environ.get("DUMP_MAX_GB", "500")) * 1024 ** 3)
+DUMP_CHUNK_BYTES = int(os.environ.get("DUMP_CHUNK_MB", "8")) * 1024 ** 2
+DUMP_MIN_FREE_BYTES = int(float(os.environ.get("DUMP_MIN_FREE_GB", "2")) * 1024 ** 3)
+DUMP_KEEP_FILE_AFTER_RESTORE = os.environ.get("DUMP_KEEP_FILE_AFTER_RESTORE", "0") == "1"
+DUMP_RESTORE_JOBS = int(os.environ.get("DUMP_RESTORE_JOBS", "4"))   # parallel pg_restore workers
+DUMP_STALE_UPLOAD_DAYS = int(os.environ.get("DUMP_STALE_UPLOAD_DAYS", "3"))
+# PostgreSQL dumps go into the app's own Postgres server by default, each
+# into its own database owned by its own restricted role. The admin login
+# (to create those) defaults to the app's database login.
+DUMP_PG_HOST = os.environ.get("DUMP_PG_HOST", DATABASES["default"]["HOST"])
+DUMP_PG_PORT = int(os.environ.get("DUMP_PG_PORT", DATABASES["default"]["PORT"] or 5432))
+DUMP_PG_ADMIN_USER = os.environ.get("DUMP_PG_ADMIN_USER", DATABASES["default"]["USER"])
+DUMP_PG_ADMIN_PASSWORD = os.environ.get("DUMP_PG_ADMIN_PASSWORD", DATABASES["default"]["PASSWORD"])
+DUMP_PG_ADMIN_DB = os.environ.get("DUMP_PG_ADMIN_DB", DATABASES["default"]["NAME"])
+# MySQL / MariaDB dumps go into the MariaDB service.
+DUMP_MYSQL_HOST = os.environ.get("DUMP_MYSQL_HOST", "dumpmysql")
+DUMP_MYSQL_PORT = int(os.environ.get("DUMP_MYSQL_PORT", "3306"))
+DUMP_MYSQL_ROOT_PASSWORD = os.environ.get("DUMP_MYSQL_ROOT_PASSWORD", "dumproot")
+# MongoDB dumps go into the MongoDB service.
+DUMP_MONGO_HOST = os.environ.get("DUMP_MONGO_HOST", "dumpmongo")
+DUMP_MONGO_PORT = int(os.environ.get("DUMP_MONGO_PORT", "27017"))
+DUMP_MONGO_ROOT_USER = os.environ.get("DUMP_MONGO_ROOT_USER", "root")
+DUMP_MONGO_ROOT_PASSWORD = os.environ.get("DUMP_MONGO_ROOT_PASSWORD", "dumproot")
+# Tables with more rows than this get their per-column value statistics
+# (distinct values, common values, examples) from a sample of this many
+# rows during schema sync, instead of reading the whole table.
+AGENT_STATS_SAMPLE_ROWS = int(os.environ.get("AGENT_STATS_SAMPLE_ROWS", "200000"))

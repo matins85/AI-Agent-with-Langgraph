@@ -163,3 +163,43 @@ def embed_missing_tables(datasource_id):
             logger.warning("Embedding table %s.%s failed", t.schema_name, t.table_name, exc_info=True)
     logger.info("embed_missing_tables %s: %d embedded, %d failed", datasource_id, done, failed)
     return {"embedded": done, "failed": failed}
+
+
+# ----------------------------------------------------------------------
+# Database dump restores (see datasources/dumps/)
+# ----------------------------------------------------------------------
+# A big dump can take hours: this task gets a week instead of the global
+# 30-minute limit. It runs on its own "restore" queue and worker.
+_A_WEEK = 7 * 24 * 3600
+
+
+@shared_task(time_limit=_A_WEEK, soft_time_limit=_A_WEEK - 60)
+def restore_database_dump(import_id):
+    from .dumps.runner import run_import
+    run_import(import_id)
+
+
+@shared_task
+def drop_restored_database(engine, name):
+    """Remove the database a dump was restored into (when its data source
+    is deleted)."""
+    from .dumps import targets
+    if engine in targets.DROP:
+        targets.DROP[engine](name)
+
+
+@shared_task
+def cleanup_stale_dump_uploads():
+    """Uploads that stopped part-way and were never resumed are removed
+    after DUMP_STALE_UPLOAD_DAYS days, so they don't fill the disk."""
+    import os
+    from datetime import timedelta
+    from django.conf import settings
+    from .models import DatabaseImport, ImportStatus
+    cutoff = timezone.now() - timedelta(days=settings.DUMP_STALE_UPLOAD_DAYS)
+    for imp in DatabaseImport.objects.filter(status=ImportStatus.UPLOADING, updated_at__lt=cutoff):
+        if imp.file_path and os.path.exists(imp.file_path):
+            os.remove(imp.file_path)
+        imp.status = ImportStatus.CANCELLED
+        imp.stage = "The upload was not finished and has been removed."
+        imp.save(update_fields=["status", "stage", "updated_at"])

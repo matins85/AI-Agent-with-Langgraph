@@ -55,6 +55,10 @@ except Exception:
     )
 
 
+# PostgreSQL types with no "=" operator (see column_statistics).
+_PG_NO_EQUALITY = {"point", "line", "lseg", "box", "path", "polygon", "circle"}
+
+
 class SQLConnector(BaseConnector):
     """One SQLAlchemy engine per data source. Pooled by default."""
 
@@ -343,6 +347,15 @@ class SQLConnector(BaseConnector):
         if self.datasource.type == DataSourceType.MYSQL:
             column_quoted = f"`{column}`"
 
+        # Some PostgreSQL types have no "equals" operator (json, xml, the
+        # geometric types), so DISTINCT / GROUP BY on them fails. For these
+        # statistics their values are compared as text instead.
+        value_expr = column_quoted
+        dt = data_type.lower().strip()
+        if self.datasource.type == DataSourceType.POSTGRES and (
+                dt in ("json", "xml", "null", "nulltype") or dt in _PG_NO_EQUALITY):
+            value_expr = f"CAST({column_quoted} AS text)"
+
         is_numeric = any(k in data_type.lower()
                          for k in ("int", "decimal", "numeric", "float", "double", "real"))
         is_datetime = any(k in data_type.lower() for k in ("date", "time", "timestamp"))
@@ -372,15 +385,28 @@ class SQLConnector(BaseConnector):
                     if agg:
                         stats.update(min=_j(agg[0]), max=_j(agg[1]))
                 else:
+                    # Counting distinct values reads and sorts the whole
+                    # column (seconds per column on tens of millions of
+                    # rows). On big tables these value statistics come from
+                    # the first rows instead; counts, min and max stay exact.
+                    from django.conf import settings as _st
+                    cap = int(getattr(_st, "AGENT_STATS_SAMPLE_ROWS", 200000))
+                    if cap and total > cap:
+                        top = (f"SELECT TOP {cap} {column_quoted} FROM {qualified}"
+                               if self.datasource.type == DataSourceType.MSSQL
+                               else f"SELECT {column_quoted} FROM {qualified} LIMIT {cap}")
+                        qualified = f"({top}) AS _sample"
+                        total = min(total, cap)
+                        stats["stats_from_sample_rows"] = cap
                     distinct = conn.execute(text(
-                        f"SELECT COUNT(DISTINCT {column_quoted}) FROM {qualified}"
+                        f"SELECT COUNT(DISTINCT {value_expr}) FROM {qualified}"
                     )).scalar() or 0
                     stats["distinct_count"] = distinct
                     # If low-cardinality, grab the distribution
                     if 0 < distinct <= 20 and total > 0:
                         dist = conn.execute(text(
-                            f"SELECT {column_quoted}, COUNT(*) FROM {qualified} "
-                            f"GROUP BY {column_quoted} ORDER BY COUNT(*) DESC"
+                            f"SELECT {value_expr}, COUNT(*) FROM {qualified} "
+                            f"GROUP BY {value_expr} ORDER BY COUNT(*) DESC"
                         )).fetchall()
                         stats["distribution"] = {
                             str(_j(row[0])): round((row[1] / total * 100), 2)
@@ -390,7 +416,7 @@ class SQLConnector(BaseConnector):
                         # Many distinct values: keep a few real examples so
                         # the AI can see what this column actually holds.
                         ex = conn.execute(text(
-                            f"SELECT DISTINCT {column_quoted} FROM {qualified} "
+                            f"SELECT DISTINCT {value_expr} FROM {qualified} "
                             f"WHERE {column_quoted} IS NOT NULL LIMIT 8"
                         )).fetchall() if self.datasource.type != DataSourceType.MSSQL else conn.execute(text(
                             f"SELECT DISTINCT TOP 8 {column_quoted} FROM {qualified} "

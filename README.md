@@ -56,6 +56,11 @@ API, OpenAI, Anthropic, Google), or a mix of both, one model per job.
   questions it asked you. A new conversation starts fresh and never uses what
   was said in another one.
 
+**Restore a database from a dump file**
+- On the Data sources page, upload a dump (any size) and it becomes a data
+  source: PostgreSQL, MySQL / MariaDB, SQLite or MongoDB, compressed or not
+  (see [Restoring a database dump](#restoring-a-database-dump)).
+
 **Uploads**
 - Excel (.xlsx, .xls), CSV, TSV, JSON and Parquet files become real tables
   that you can query like a database (see [Uploading files](#uploading-files)).
@@ -163,6 +168,9 @@ docker compose -f docker-compose.dev.yml up --build
 | `chatbot_celery_worker` | Background jobs (sync, enrichment, health checks) | – |
 | `chatbot_celery_ingest` | Upload processing | – |
 | `chatbot_celery_beat` | Scheduled jobs | – |
+| `chatbot_celery_restore` | Restores uploaded database dumps (one at a time, no time limit) | – |
+| `chatbot_dump_mysql` | MariaDB 11.4: MySQL / MariaDB dumps are restored here | internal only |
+| `chatbot_dump_mongo` | MongoDB 7: MongoDB dumps are restored here | internal only |
 | `chatbot_flower` | Celery monitor | 5555 |
 | `chatbot_frontend` | Vite dev server | 5173 |
 
@@ -306,6 +314,54 @@ as text; the agent can still work with them.
 
 ---
 
+## Restoring a database dump
+
+**Data sources → Restore from a dump.** Choose the file, optionally give it a
+name and a short description, and it uploads and restores in the background.
+The result is a normal data source the agent can query (visible only to the
+person who uploaded it until an admin opens it up).
+
+**What can be restored** (recognised from the file's contents, not its name):
+
+| Database | Dump formats |
+|---|---|
+| PostgreSQL | `pg_dump` plain SQL, custom (`-Fc`), tar (`-Ft`), directory (`-Fd`, packed as zip/tar); `pg_dumpall` |
+| MySQL / MariaDB | `mysqldump` / `mariadb-dump` SQL (MySQL 8 specifics are adapted for MariaDB) |
+| SQLite | the database file itself, or a `.dump` / plain SQL script |
+| MongoDB | `mongodump --archive` (with or without `--gzip`), or a dump folder packed as zip/tar |
+
+Any of them may be compressed (gzip, bzip2, xz, zstd) or packed in zip / tar.
+Not supported: SQL Server `.bak` and Oracle `.dmp` (they need their own
+servers); the app says so and suggests exporting as SQL instead.
+
+**Large files.** The browser sends the file in 8 MB pieces with a checksum
+each. A damaged piece is sent again; if the connection drops or the page is
+reloaded, choosing the same file again continues where it stopped. Nothing is
+held in memory on the server. Keep the tab open while the file uploads; the
+restore itself runs on the server and needs no open tab.
+
+**How it is restored.** Each dump gets its own database and its own
+restricted login (PostgreSQL dumps go into the app's Postgres; MySQL and
+MongoDB dumps into the `dumpmysql` / `dumpmongo` services). The restore and
+all later queries use only that login, so a dump cannot reach the server,
+other databases, roles or files. Client commands written into SQL dumps
+(`\!` shell, file reads/writes, `\copy`, `system`, `source`) are left out,
+and the MariaDB client runs in `--sandbox` mode. Statements the database
+refuses are skipped and listed ("N statements were skipped").
+
+**Progress, cancel, retry.** Each restore shows its stage and progress. Cancel
+stops it and removes what was half-restored. A failed restore can be retried
+when the file was recognised. Deleting the data source deletes its restored
+database too.
+
+**Disk space.** Uploads and restored data live in Docker volumes. On macOS
+these sit inside Docker Desktop's disk image (Settings → Resources → Disk
+usage limit); give it room for the dump plus the restored database. The
+uploaded file is deleted after a successful restore unless
+`DUMP_KEEP_FILE_AFTER_RESTORE=1`.
+
+---
+
 ## Safety
 
 - **Reads can't change data.** Every read runs in a read-only transaction, and
@@ -369,6 +425,11 @@ backend. The most useful ones:
 | `AGENT_USE_LEARNED_QUERIES` | off | Use past successful queries as examples |
 | `AGENT_REMEMBER_MEANINGS` | off | Remember what a word meant (from your answers) across conversations |
 | `AGENT_VALIDATE_RESPONSES` | off | Score answers with the validation model |
+| `DUMP_MAX_GB` / `DUMP_MIN_FREE_GB` | 500 / 2 | Largest dump accepted; disk space that must stay free |
+| `DUMP_RESTORE_JOBS` | 4 | Parallel workers for PostgreSQL custom/directory dumps |
+| `DUMP_KEEP_FILE_AFTER_RESTORE` | off | Keep the uploaded file after a successful restore |
+| `DUMP_MYSQL_ROOT_PASSWORD`, `DUMP_MONGO_ROOT_USER`, `DUMP_MONGO_ROOT_PASSWORD` | dumproot / root / dumproot | Admin logins of the dump servers (must match docker-compose) |
+| `AGENT_STATS_SAMPLE_ROWS` | 200000 | Big tables: value statistics during sync come from this many rows |
 | `OLLAMA_BASE_URL` | `http://host.docker.internal:11434` | Where Ollama runs |
 
 ---
@@ -410,6 +471,8 @@ python manage.py runserver 8000
 | Map shows a grey background | The tile server is unreachable; set `VITE_MAP_TILE_URL` or check network access |
 | `relation "…" does not exist` after an update | Run `migrate` |
 | Frontend can't find a package (e.g. `react-leaflet`) | `docker compose -f docker-compose.dev.yml exec frontend npm install`, then restart |
+| A dump restore fails with "server isn't reachable" | Start the dump services: `docker compose -f docker-compose.dev.yml up -d dumpmysql dumpmongo celery_restore`, then Retry |
+| "This dump was made by a newer PostgreSQL" | Rebuild the backend image (`./rebuild.sh`) so it gets the newest PostgreSQL client |
 | Upload failed | The document shows the reason. Re-upload after restarting `chatbot_celery_ingest` if the code changed |
 
 ## Tips

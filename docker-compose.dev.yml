@@ -1,7 +1,10 @@
 services:
   db:
-    # pgvector/pgvector ships Postgres with pgvector preinstalled
-    image: pgvector/pgvector:pg16
+    # Postgres 16 with pgvector (embeddings) and PostGIS (map data in
+    # restored dumps). Built from docker/db/Dockerfile; same data volume.
+    build:
+      context: ./docker/db
+    image: chatbot-db:pg16-postgis
     container_name: chatbot_db
     environment:
       POSTGRES_DB: ${DB_NAME:-chatbot}
@@ -109,6 +112,79 @@ services:
       - "host.docker.internal:host-gateway"
     restart: unless-stopped
 
+  # ---------------------------------------------------------------------
+  # Uploaded database dumps (Data sources -> Restore from a dump file).
+  # MySQL/MariaDB and MongoDB dumps are restored into these servers, each
+  # into its own database with its own restricted login; PostgreSQL dumps
+  # go into `db` the same way. Not published to your machine: only the
+  # backend containers reach them.
+  # ---------------------------------------------------------------------
+  dumpmysql:
+    image: mariadb:11.4
+    container_name: chatbot_dump_mysql
+    environment:
+      MARIADB_ROOT_PASSWORD: ${DUMP_MYSQL_ROOT_PASSWORD:-dumproot}
+    command: >
+      --max-allowed-packet=1G
+      --local-infile=0
+      --skip-name-resolve
+      --innodb-buffer-pool-size=512M
+    volumes:
+      - dump_mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  dumpmongo:
+    image: mongo:7
+    container_name: chatbot_dump_mongo
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${DUMP_MONGO_ROOT_USER:-root}
+      MONGO_INITDB_ROOT_PASSWORD: ${DUMP_MONGO_ROOT_PASSWORD:-dumproot}
+    volumes:
+      - dump_mongo_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  # Restores run here: one at a time, with no time limit (a big dump can
+  # take hours), so they never hold up the other workers.
+  celery_restore:
+    image: chatbot-backend:latest
+    container_name: chatbot_celery_restore
+    command: celery -A chatbot_server worker -Q restore --loglevel=info --concurrency=1 --prefetch-multiplier=1 -n restore@%h
+    volumes:
+      - ./backend:/code
+      - media_volume:/code/media
+    env_file:
+      - ./backend/.env
+    environment:
+      - DB_HOST=db
+      - DB_PORT=5432
+      - REDIS_URL=redis://redis:6379/0
+      - SERVICE_ROLE=celery_restore
+      - SKIP_SETUP=1
+      - DUMP_MYSQL_HOST=dumpmysql
+      - DUMP_MONGO_HOST=dumpmongo
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      dumpmysql:
+        condition: service_healthy
+      dumpmongo:
+        condition: service_healthy
+      web:
+        condition: service_started
+    restart: unless-stopped
+
   celery_ingest:
     image: chatbot-backend:latest
     container_name: chatbot_celery_ingest
@@ -214,6 +290,8 @@ networks:
     external: true
 
 volumes:
+  dump_mysql_data:
+  dump_mongo_data:
   postgres_data:
   redis_data:
   static_volume:

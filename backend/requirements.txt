@@ -83,6 +83,7 @@ sentence-transformers>=3,<6
 # ==============================================================================
 pymongo>=4.10,<5
 pymysql>=1.1,<2
+zstandard>=0.22,<1         # .zst-compressed database dumps
 # elasticsearch and pyodbc intentionally omitted — they require system libs
 # not in the base image. Add them back when you need them and rebuild.
 

@@ -172,3 +172,33 @@ export interface LLMModel {
   last_health_status: string
   last_latency_ms?: number
 }
+
+/** A database dump uploaded to be restored into its own database. */
+export type ImportStatus =
+  | 'uploading' | 'queued' | 'detecting' | 'preparing' | 'restoring'
+  | 'finishing' | 'ready' | 'failed' | 'cancelled'
+
+export interface DatabaseImport {
+  id: string
+  name: string
+  description: string
+  original_filename: string
+  size_bytes: number
+  received_bytes: number
+  status: ImportStatus
+  status_label: string
+  stage: string
+  progress: number
+  detected_format: string
+  engine: string
+  warnings: string[]
+  warning_count: number
+  error: string
+  datasource: string | null
+  datasource_name: string | null
+  chunk_size: number
+  created_at: string
+  started_at: string | null
+  finished_at: string | null
+  updated_at: string
+}

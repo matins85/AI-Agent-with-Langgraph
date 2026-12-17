@@ -344,3 +344,78 @@ class MapLayer(models.Model):
 
     def __str__(self):
         return f"{self.name} ({self.feature_count} areas)"
+
+
+class ImportStatus(models.TextChoices):
+    UPLOADING = "uploading", "Uploading"
+    QUEUED = "queued", "Waiting to restore"
+    DETECTING = "detecting", "Checking the file"
+    PREPARING = "preparing", "Unpacking"
+    RESTORING = "restoring", "Restoring"
+    FINISHING = "finishing", "Setting up the data source"
+    READY = "ready", "Ready"
+    FAILED = "failed", "Failed"
+    CANCELLED = "cancelled", "Cancelled"
+
+
+class DatabaseImport(models.Model):
+    """A database dump uploaded by a user and restored into its own,
+    isolated database, which then becomes a data source.
+
+    The file arrives in pieces (resumable upload), then a background job
+    works out what kind of dump it is, restores it with the right tool as
+    a restricted database user, and registers the result as a DataSource.
+    """
+    ACTIVE = (ImportStatus.QUEUED, ImportStatus.DETECTING, ImportStatus.PREPARING,
+              ImportStatus.RESTORING, ImportStatus.FINISHING)
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="database_imports",
+        help_text="Who uploaded the dump.",
+    )
+    name = models.CharField(max_length=128, blank=True,
+                            help_text="Name for the new data source (made from the file name if empty).")
+    description = models.TextField(blank=True,
+                                   help_text="What the data is about; helps the agent choose this source.")
+
+    original_filename = models.CharField(max_length=512)
+    size_bytes = models.BigIntegerField(help_text="Full size of the uploaded file.")
+    received_bytes = models.BigIntegerField(default=0, help_text="How much has arrived so far.")
+    fingerprint = models.CharField(
+        max_length=600, blank=True, db_index=True,
+        help_text="Name, size and date of the user's file, to resume an interrupted upload.",
+    )
+    file_path = models.CharField(max_length=1024, blank=True)
+
+    status = models.CharField(max_length=16, choices=ImportStatus.choices,
+                              default=ImportStatus.UPLOADING, db_index=True)
+    stage = models.CharField(max_length=300, blank=True, help_text="What is happening now, in plain words.")
+    progress = models.FloatField(default=0.0, help_text="0 to 1 for the current stage.")
+
+    detected_format = models.CharField(max_length=64, blank=True)
+    engine = models.CharField(max_length=16, blank=True,
+                              help_text="postgres / mysql / sqlite / mongodb")
+    target_database = models.CharField(max_length=128, blank=True,
+                                       help_text="The isolated database (or file) it was restored into.")
+    warnings = models.JSONField(default=list, blank=True,
+                                help_text="Problems the restore skipped over (first few, in plain words).")
+    warning_count = models.IntegerField(default=0)
+    error = models.TextField(blank=True)
+
+    datasource = models.ForeignKey(DataSource, null=True, blank=True, on_delete=models.SET_NULL,
+                                   related_name="imports")
+    cancel_requested = models.BooleanField(default=False)
+    task_id = models.CharField(max_length=64, blank=True)
+
+    started_at = models.DateTimeField(null=True, blank=True)
+    finished_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "datasources_database_import"
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"{self.original_filename} ({self.status})"

@@ -8,15 +8,30 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /code
 
-# System dependencies — PostgreSQL client, build tools, misc runtime libs
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    gcc \
-    g++ \
-    postgresql-client \
-    libpq-dev \
-    netcat-openbsd \
-    curl \
-    git \
+# System dependencies — build tools, misc runtime libs, and the tools that
+# restore uploaded database dumps:
+#   * PostgreSQL client (psql, pg_restore) from the PostgreSQL project's own
+#     repository, newest version available: pg_restore can only read dumps
+#     made by the same or an older PostgreSQL, so the newest one reads them all.
+#   * MariaDB client (restores MySQL / MariaDB dumps; --sandbox mode needed).
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
+    && install -d /usr/share/postgresql-common/pgdg \
+    && curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+         https://www.postgresql.org/media/keys/ACCC4CF8.asc \
+    && . /etc/os-release \
+    && echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt ${VERSION_CODENAME}-pgdg main" \
+         > /etc/apt/sources.list.d/pgdg.list \
+    && apt-get update \
+    && PG_CLIENT=$(apt-cache search --names-only '^postgresql-client-[0-9]+$' | awk '{print $1}' | sort -V | tail -1) \
+    && echo "Installing $PG_CLIENT" \
+    && apt-get install -y --no-install-recommends \
+         gcc \
+         g++ \
+         "$PG_CLIENT" \
+         mariadb-client \
+         libpq-dev \
+         netcat-openbsd \
+         git \
     && rm -rf /var/lib/apt/lists/* \
     && apt-get clean
 

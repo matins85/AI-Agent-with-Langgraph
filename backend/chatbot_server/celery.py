@@ -50,6 +50,13 @@ app.conf.task_routes = {
     "agents.tasks.cleanup_semantic_cache": {"queue": "maintenance"},
     "conversations.tasks.archive_old_conversations": {"queue": "maintenance"},
 
+    # Database dump restores — can run for hours, so they get their own
+    # queue and worker (celery_restore) and never hold up other work.
+    "datasources.tasks.restore_database_dump": {"queue": "restore"},
+    # Removing a restored database is quick: never wait behind a restore.
+    "datasources.tasks.drop_restored_database": {"queue": "priority"},
+    "datasources.tasks.cleanup_stale_dump_uploads": {"queue": "maintenance"},
+
     # Health checks — short, frequent; go on priority so they don't wait
     # behind a long ingest
     "llm_models.tasks.check_llm_health": {"queue": "priority"},
@@ -60,6 +67,11 @@ app.conf.task_routes = {
 # Scheduled tasks
 # ==============================================================================
 app.conf.beat_schedule = {
+    # Remove dump uploads that stopped part-way and were never resumed.
+    "cleanup-stale-dump-uploads": {
+        "task": "datasources.tasks.cleanup_stale_dump_uploads",
+        "schedule": crontab(hour=3, minute=17),
+    },
     # Refresh schema introspection every 6 hours per registered data source.
     # The user also gets a sync on create and can trigger one from the UI;
     # this is just the safety-net periodic refresh.

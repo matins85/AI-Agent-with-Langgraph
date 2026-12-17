@@ -9,16 +9,19 @@ import {
   DeleteOutlined,
   MoreOutlined,
   DatabaseOutlined,
+  CloudUploadOutlined,
 } from '@ant-design/icons'
 import { api } from '@/lib/api'
 import type { DataSource } from '@/types'
 import { DataSourceForm } from './DataSourceForm'
+import { DumpImportList, DumpImportModal } from './DumpImports'
 
 export function DataSourceList() {
   const qc = useQueryClient()
   const { message } = App.useApp()
   const [editing, setEditing] = useState<Partial<DataSource> | null>(null)
   const [creating, setCreating] = useState(false)
+  const [restoring, setRestoring] = useState(false)
 
   // Poll the list while any source is still unsynced or has a stale
   // sync — that way the "Never synced" badge flips to "Synced X ago"
@@ -85,14 +88,21 @@ export function DataSourceList() {
             Connections the agent can query. {data.length} registered.
           </div>
         </div>
-        <Button
-          type="primary"
-          icon={<PlusOutlined />}
-          onClick={() => setCreating(true)}
-        >
-          Add source
-        </Button>
+        <div style={{ display: 'flex', gap: 8 }}>
+          <Button icon={<CloudUploadOutlined />} onClick={() => setRestoring(true)}>
+            Restore from a dump
+          </Button>
+          <Button
+            type="primary"
+            icon={<PlusOutlined />}
+            onClick={() => setCreating(true)}
+          >
+            Add source
+          </Button>
+        </div>
       </div>
+
+      <DumpImportList />
 
       {isLoading && <Spin />}
 
@@ -102,7 +112,7 @@ export function DataSourceList() {
             image={Empty.PRESENTED_IMAGE_SIMPLE}
             description={
               <span style={{ color: 'var(--text-secondary)' }}>
-                No data sources yet. Add one to let the agent query your data.
+                No data sources yet. Connect a database, or restore one from a dump file.
               </span>
             }
           />
@@ -213,6 +223,7 @@ export function DataSourceList() {
       </div>
 
       {creating && <DataSourceForm open onClose={() => setCreating(false)} />}
+      <DumpImportModal open={restoring} onClose={() => setRestoring(false)} />
       {editing && <DataSourceForm open onClose={() => setEditing(null)} initial={editing} />}
     </div>
   )
