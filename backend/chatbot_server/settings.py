@@ -207,6 +207,9 @@ DATABASES = {
         "HOST": os.environ.get("DB_HOST", "db"),
         "PORT": os.environ.get("DB_PORT", "5432"),
         "CONN_MAX_AGE": 600,
+        # Check a kept-open connection before reusing it, so a database restart
+        # costs a reconnect instead of a "terminating connection" error.
+        "CONN_HEALTH_CHECKS": True,
         "OPTIONS": {"connect_timeout": 10},
     }
 }

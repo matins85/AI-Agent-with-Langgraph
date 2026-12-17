@@ -8,6 +8,7 @@ import logging
 from sqlalchemy import create_engine, text, inspect
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import SAWarning, SQLAlchemyError
+from sqlalchemy.sql import sqltypes
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +58,23 @@ except Exception:
 
 # PostgreSQL types with no "=" operator (see column_statistics).
 _PG_NO_EQUALITY = {"point", "line", "lseg", "box", "path", "polygon", "circle"}
+
+
+def _type_kind(t) -> Dict[str, Any]:
+    """What a column holds, from the SQLAlchemy type object itself:
+    "number", "datetime" or "other"; and whether its values must be
+    compared as text (no "=" operator: JSON, and any type SQLAlchemy
+    doesn't recognise, such as geometry, point or xml)."""
+    if isinstance(t, sqltypes.ARRAY):
+        kind = "other"
+    elif isinstance(t, (sqltypes.Integer, sqltypes.Numeric, sqltypes.Float)):   # Float is separate from Numeric in SQLAlchemy 2.1
+        kind = "number"
+    elif isinstance(t, (sqltypes.Date, sqltypes.DateTime, sqltypes.Time)):
+        kind = "datetime"
+    else:
+        kind = "other"
+    return {"kind": kind,
+            "compare_as_text": isinstance(t, (sqltypes.NullType, sqltypes.JSON))}
 
 
 class SQLConnector(BaseConnector):
@@ -174,7 +192,32 @@ class SQLConnector(BaseConnector):
     def inspect_table(self, schema: str, table: str) -> Dict[str, Any]:
         inspector = inspect(self.engine)
         schema_arg = schema or None
-        columns = inspector.get_columns(table, schema=schema_arg)
+        # Types SQLAlchemy doesn't know (PostGIS geometry, PostgreSQL's own
+        # point/xml, extension types...) come back as "NULL". Their real
+        # names are read from the database's catalog below, so the warning
+        # SQLAlchemy prints for each one is expected and silenced here.
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message=r"Did not recognize type", category=SAWarning)
+            columns = inspector.get_columns(table, schema=schema_arg)
+        unknown = [c["name"] for c in columns if isinstance(c["type"], sqltypes.NullType)]
+        sqlite = self.datasource.type == DataSourceType.SQLITE
+        declared = self._declared_types(schema_arg, table) if (unknown or sqlite) else {}
+        if sqlite:
+            # SQLite accepts any type name and SQLAlchemy maps names it
+            # doesn't know by SQLite's storage rules ("POINT" contains "INT",
+            # so it becomes INTEGER). Show the declared name, and treat such
+            # a guessed type as unrecognised rather than as a number.
+            # A guessed type stays a number only if the stored values
+            # really are numbers (SQLite keeps "POINT(1 1)" as text).
+            known = {k.upper() for k in self.engine.dialect.ischema_names}
+            for c in columns:
+                d = declared.get(c["name"], "")
+                if not d or d.split("(")[0].strip().upper() in known:
+                    continue
+                unknown.append(c["name"])
+                if not (_type_kind(c["type"])["kind"] == "number"
+                        and self._sqlite_all_numbers(table, c["name"])):
+                    c["type"] = sqltypes.NullType()
         pk = inspector.get_pk_constraint(table, schema=schema_arg).get("constrained_columns", [])
         fks = inspector.get_foreign_keys(table, schema=schema_arg)
         indexes = inspector.get_indexes(table, schema=schema_arg)
@@ -192,7 +235,9 @@ class SQLConnector(BaseConnector):
             "columns": [
                 {
                     "name": c["name"],
-                    "type": str(c["type"]),
+                    "type": (declared.get(c["name"]) or "unknown")
+                            if c["name"] in unknown else str(c["type"]),
+                    **_type_kind(c["type"]),
                     "nullable": bool(c.get("nullable", True)),
                     "default": str(c.get("default")) if c.get("default") is not None else None,
                     "is_primary_key": c["name"] in pk,
@@ -206,6 +251,51 @@ class SQLConnector(BaseConnector):
                 for i in indexes
             ],
         }
+
+    def _sqlite_all_numbers(self, table: str, column: str, rows: int = 1000) -> bool:
+        """True when the first stored values of a SQLite column are all numbers."""
+        t, c = table.replace('"', '""'), column.replace('"', '""')
+        try:
+            with self.engine.connect() as conn:
+                return conn.execute(text(
+                    f'SELECT 1 FROM (SELECT "{c}" AS v FROM "{t}" WHERE "{c}" IS NOT NULL LIMIT {int(rows)}) '
+                    "WHERE typeof(v) NOT IN ('integer', 'real') LIMIT 1")).first() is None
+        except SQLAlchemyError:
+            return False
+
+    def _declared_types(self, schema: Optional[str], table: str) -> Dict[str, str]:
+        """Column type names exactly as the database's own catalog states
+        them (e.g. "geometry(Point,4326)"). Used only for columns whose type
+        SQLAlchemy could not recognise."""
+        kind = self.datasource.type
+        try:
+            with self.engine.connect() as conn:
+                if kind == DataSourceType.POSTGRES:
+                    rows = conn.execute(text(
+                        "SELECT a.attname, format_type(a.atttypid, a.atttypmod) "
+                        "FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid "
+                        "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                        "WHERE n.nspname = COALESCE(:s, current_schema()) AND c.relname = :t "
+                        "AND a.attnum > 0 AND NOT a.attisdropped"), {"s": schema, "t": table})
+                elif kind == DataSourceType.MYSQL:
+                    rows = conn.execute(text(
+                        "SELECT COLUMN_NAME, COLUMN_TYPE FROM information_schema.COLUMNS "
+                        "WHERE TABLE_SCHEMA = COALESCE(:s, DATABASE()) AND TABLE_NAME = :t"),
+                        {"s": schema, "t": table})
+                elif kind == DataSourceType.MSSQL:
+                    rows = conn.execute(text(
+                        "SELECT COLUMN_NAME, DATA_TYPE FROM INFORMATION_SCHEMA.COLUMNS "
+                        "WHERE TABLE_SCHEMA = COALESCE(:s, SCHEMA_NAME()) AND TABLE_NAME = :t"),
+                        {"s": schema, "t": table})
+                elif kind == DataSourceType.SQLITE:
+                    quoted = table.replace('"', '""')
+                    rows = [(r[1], r[2]) for r in conn.execute(text(f'PRAGMA table_info("{quoted}")'))]
+                else:
+                    return {}
+                return {str(r[0]): str(r[1]) for r in rows if r[1]}
+        except SQLAlchemyError as exc:
+            logger.debug("Could not read declared types for %s: %s", table, exc)
+            return {}
 
     def sample_rows(self, schema: str, table: str, limit: int = 5) -> List[Dict[str, Any]]:
         qualified = self._qualify(schema, table)
@@ -335,7 +425,8 @@ class SQLConnector(BaseConnector):
             return [(r[0], int(r[1])) for r in conn.execute(text(sql), params).fetchall()]
 
     def column_statistics(self, schema: str, table: str, column: str,
-                          data_type: str) -> Dict[str, Any]:
+                          data_type: str, kind: Optional[str] = None,
+                          compare_as_text: Optional[bool] = None) -> Dict[str, Any]:
         """Gather min/max/avg/null%/distinct for a single column.
 
         Kept intentionally conservative — a full ANALYZE is too expensive
@@ -352,13 +443,18 @@ class SQLConnector(BaseConnector):
         # statistics their values are compared as text instead.
         value_expr = column_quoted
         dt = data_type.lower().strip()
-        if self.datasource.type == DataSourceType.POSTGRES and (
-                dt in ("json", "xml", "null", "nulltype") or dt in _PG_NO_EQUALITY):
+        if compare_as_text is None:      # caller without inspection details
+            compare_as_text = dt in ("json", "xml", "null", "nulltype", "unknown") or dt in _PG_NO_EQUALITY
+        if self.datasource.type == DataSourceType.POSTGRES and compare_as_text:
             value_expr = f"CAST({column_quoted} AS text)"
 
-        is_numeric = any(k in data_type.lower()
-                         for k in ("int", "decimal", "numeric", "float", "double", "real"))
-        is_datetime = any(k in data_type.lower() for k in ("date", "time", "timestamp"))
+        if kind is not None:
+            # Decided from the type SQLAlchemy read, not from the name:
+            # "point" or "interval" contain "int" but are not numbers.
+            is_numeric, is_datetime = kind == "number", kind == "datetime"
+        else:
+            is_numeric = any(k in dt for k in ("int", "decimal", "numeric", "float", "double", "real"))
+            is_datetime = any(k in dt for k in ("date", "time", "timestamp"))
 
         stats: Dict[str, Any] = {}
         try:

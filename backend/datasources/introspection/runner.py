@@ -97,6 +97,8 @@ def sync_datasource_schema(datasource: DataSource,
                             stats = connector.column_statistics(
                                 schema_name, table_name,
                                 col["name"], col["type"],
+                                kind=col.get("kind"),
+                                compare_as_text=col.get("compare_as_text"),
                             )
                         except Exception as exc:
                             logger.debug("stats failed for %s.%s: %s",
@@ -259,7 +261,9 @@ def _build_intelligence_payload(inspection: Dict[str, Any],
     gotchas: List[str] = []
     for col in inspection["columns"]:
         if col.get("nullable"):
-            if any(k in col["type"].lower() for k in ("int", "decimal", "numeric", "float")):
+            numeric = (col["kind"] == "number" if col.get("kind") is not None
+                       else any(k in col["type"].lower() for k in ("int", "decimal", "numeric", "float")))
+            if numeric:
                 gotchas.append(
                     f"Column '{col['name']}' is nullable — use COALESCE({col['name']}, 0) in aggregations"
                 )
