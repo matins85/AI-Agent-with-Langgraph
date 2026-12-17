@@ -49,6 +49,8 @@ app.conf.task_routes = {
     # Housekeeping — low priority, runs on maintenance
     "agents.tasks.cleanup_semantic_cache": {"queue": "maintenance"},
     "conversations.tasks.archive_old_conversations": {"queue": "maintenance"},
+    # A new conversation's title: quick, and the user is looking at the list.
+    "conversations.tasks.generate_conversation_title": {"queue": "priority"},
 
     # Database dump restores — can run for hours, so they get their own
     # queue and worker (celery_restore) and never hold up other work.

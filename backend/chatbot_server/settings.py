@@ -524,3 +524,20 @@ DUMP_MONGO_ROOT_PASSWORD = os.environ.get("DUMP_MONGO_ROOT_PASSWORD", "dumproot"
 # (distinct values, common values, examples) from a sample of this many
 # rows during schema sync, instead of reading the whole table.
 AGENT_STATS_SAMPLE_ROWS = int(os.environ.get("AGENT_STATS_SAMPLE_ROWS", "200000"))
+
+
+# ----------------------------------------------------------------------
+# Conversation titles
+# ----------------------------------------------------------------------
+# After the first answer, the fast (routing) model sums the conversation up
+# in a short title. Until then, and if that fails, the first question is
+# the title. A name the user types is never replaced.
+CONVERSATION_SMART_TITLES = os.environ.get("CONVERSATION_SMART_TITLES", "true").lower() == "true"
+CONVERSATION_TITLE_MAX_CHARS = int(os.environ.get("CONVERSATION_TITLE_MAX_CHARS", "60"))
+CONVERSATION_TITLE_MIN_WORDS = int(os.environ.get("CONVERSATION_TITLE_MIN_WORDS", "2"))
+CONVERSATION_TITLE_MAX_WORDS = int(os.environ.get("CONVERSATION_TITLE_MAX_WORDS", "6"))
+# Reply-length cap: generous because "thinking" models reason before the JSON.
+CONVERSATION_TITLE_MAX_TOKENS = int(os.environ.get("CONVERSATION_TITLE_MAX_TOKENS", "400"))
+CONVERSATION_TITLE_QUESTION_CHARS = int(os.environ.get("CONVERSATION_TITLE_QUESTION_CHARS", "1200"))
+CONVERSATION_TITLE_ANSWER_CHARS = int(os.environ.get("CONVERSATION_TITLE_ANSWER_CHARS", "600"))
+

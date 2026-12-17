@@ -840,8 +840,12 @@ def run_agent_stream(user, conversation_id: Optional[str], message: str,
 
     # Name the conversation after its first question, and move it to the
     # top of the list (saving bumps "last activity").
+    # The first question is the title straight away; once the first answer
+    # is written, a short summary title replaces it (in the background).
+    title_pending = False
     if not conv.title or conv.title == NEW_CONVERSATION_TITLE:
         conv.title = _title_from(message)
+        title_pending = bool(getattr(settings, "CONVERSATION_SMART_TITLES", True))
     conv.save(update_fields=["title", "updated_at"])
 
     yield {
@@ -849,6 +853,7 @@ def run_agent_stream(user, conversation_id: Optional[str], message: str,
         "conversation_id": str(conv.id),
         "message_id": str(user_msg.id),
         "title": conv.title,
+        "title_pending": title_pending,
     }
 
     # Was the agent waiting for an answer to a clarification question?
@@ -950,6 +955,8 @@ def run_agent_stream(user, conversation_id: Optional[str], message: str,
             assistant_msg.save(update_fields=["content", "sources", "models_used", "scores"])
         except Exception:
             logger.exception("Failed to persist cached assistant message")
+        if title_pending:
+            _queue_title(conv)
         yield {"type": "complete", "message_id": str(assistant_msg.id),
                "conversation_id": str(conv.id)}
         return
@@ -1250,11 +1257,24 @@ def run_agent_stream(user, conversation_id: Optional[str], message: str,
         logger.exception("Agent run failed")
         yield {"type": "error", "message": str(exc)[:500]}
 
+    if title_pending:
+        _queue_title(conv)
     yield {
         "type": "complete",
         "message_id": str(assistant_msg.id),
         "conversation_id": str(conv.id),
     }
+
+
+def _queue_title(conv) -> None:
+    """Start the summary title for a new conversation. Started after the
+    answer so it never slows the answer down; if it can't start, the first
+    question simply stays the title."""
+    try:
+        from conversations.tasks import generate_conversation_title
+        generate_conversation_title.delay(str(conv.id), conv.title)
+    except Exception:
+        logger.warning("Could not start the title for conversation %s", conv.id, exc_info=True)
 
 
 def run_agent_sync(user, conversation_id: Optional[str], message: str) -> Dict[str, Any]:
